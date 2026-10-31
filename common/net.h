@@ -1,5 +1,5 @@
-#ifndef OSN_NET_H
-#define OSN_NET_H
+#ifndef NET_H
+#define NET_H
 #include <stddef.h>
 #include <stdint.h>
 #include "protocol.h"

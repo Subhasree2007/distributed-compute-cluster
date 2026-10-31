@@ -1,5 +1,5 @@
-#ifndef OSN_AUTOGRADER_H
-#define OSN_AUTOGRADER_H
+#ifndef PROTOCOL_H
+#define PROTOCOL_H
 /*
  * Shared protocol definitions.
  */
