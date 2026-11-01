@@ -14,6 +14,9 @@
 #define HEARTBEAT_SEC     2
 #define DEFAULT_PORT_DISC 9999
 #define MAX_MSG_LEN       (1u << 20)
+#define HASH_LEN        65     /* SHA-256 hex + NUL */
+#define MAX_CKPT_LEN    8192
+#define MAX_TELEM_JOBS  64
 
 /*  states  */
 typedef enum {
@@ -62,7 +65,10 @@ typedef enum {
     MSG_S_REGISTER_ACK = 200,
     MSG_S_ASSIGN_JOB,
     MSG_S_CANCEL_JOB,
-    
+    MSG_S_PREEMPT_JOB,      /* NEW: kill for preemption, not a failure */
+    MSG_S_MIGRATE_JOB,      /* NEW: SIGTERM, 2 s, SIGKILL */
+    MSG_S_BINARY_DATA,      /* NEW: file bytes for a job */
+    MSG_S_CHECKPOINT,       /* NEW: saved checkpoint to restore */
 
     /* worker -> scheduler  */
     MSG_W_REGISTER = 300,
@@ -70,6 +76,9 @@ typedef enum {
     MSG_W_PROGRESS,
     MSG_W_JOB_DONE,
     MSG_W_DRAINING,
+    MSG_W_CACHE_REPORT,     /* NEW: hashes I hold */
+    MSG_W_CACHE_MISS,       /* NEW: a file you think I have is gone */
+    MSG_W_CHECKPOINT,       /* NEW: new checkpoint from a running job */
     
 } msg_type_t;
 
@@ -94,6 +103,10 @@ typedef struct {
 } msg_submit_ack_t;
 
 /* ---- M1: scheduler payloads ---- */
+
+    /* TODO (M1): msg_cancel_job_t { uint32_t job_id; }
+       TODO (M1): add to msg_assign_job_t (Week 4): hash[HASH_LEN],
+                  has_binary, file_size, has_checkpoint */
 typedef struct {
     uint32_t worker_id;
 } msg_register_ack_t;
@@ -108,12 +121,15 @@ typedef struct {
 } msg_assign_job_t;
 
 /* ---- M2: worker payloads ---- */
+
+/* MSG_W_REGISTER */
 typedef struct {
     uint32_t cores;
     uint32_t ram_mb;
     uint32_t gpu;
 } msg_register_t;
 
+/* MSG_W_HEARTBEAT: this struct, then running_jobs x job_telemetry_t */
 typedef struct {
     uint32_t cpu_load_pct;
     uint32_t running_jobs;
@@ -121,9 +137,47 @@ typedef struct {
 
 typedef struct {
     uint32_t job_id;
+    uint32_t cur_ram_mb;
+    uint32_t page_faults;
+    uint32_t cpu_time_ms;
+} job_telemetry_t;
+
+/* MSG_W_PROGRESS: this struct, then `len` bytes of output text */
+typedef struct {
+    uint32_t job_id;
+    uint32_t len;
+} msg_progress_t;
+
+/* MSG_W_JOB_DONE */
+typedef struct {
+    uint32_t job_id;
     uint32_t state;
     int32_t  exit_code;
+    uint32_t peak_ram_mb;
+    uint32_t cpu_time_ms;
     char     diagnosis[MAX_DIAG_LEN];
 } msg_job_done_t;
+
+/* MSG_W_DRAINING: empty payload, no struct needed */
+
+/* ---- Week 4: executable cache ---- */
+/* MSG_W_CACHE_REPORT: this struct, then `count` x char[HASH_LEN] */
+typedef struct {
+    uint32_t count;
+} msg_cache_report_t;
+
+/* MSG_W_CACHE_MISS */
+typedef struct {
+    uint32_t job_id;
+    char     hash[HASH_LEN];
+} msg_cache_miss_t;
+
+/* ---- Week 5: checkpoints ---- */
+/* MSG_W_CHECKPOINT: this struct, then `len` bytes of checkpoint data */
+typedef struct {
+    uint32_t job_id;
+    uint32_t seq;
+    uint32_t len;
+} msg_checkpoint_t;
 
 #endif 
