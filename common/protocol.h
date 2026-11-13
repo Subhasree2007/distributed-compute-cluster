@@ -103,7 +103,9 @@ typedef struct {
 } msg_submit_ack_t;
 
 /* ---- M1: scheduler payloads ---- */
-
+typedef struct {
+    uint32_t job_id;
+} msg_cancel_job_t;
     /* TODO (M1): msg_cancel_job_t { uint32_t job_id; }
        TODO (M1): add to msg_assign_job_t (Week 4): hash[HASH_LEN],
                   has_binary, file_size, has_checkpoint */
