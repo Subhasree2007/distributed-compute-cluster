@@ -104,24 +104,35 @@ typedef struct {
 
 /* ---- M1: scheduler payloads ---- */
 typedef struct {
-    uint32_t job_id;
-} msg_cancel_job_t;
-    /* TODO (M1): msg_cancel_job_t { uint32_t job_id; }
-       TODO (M1): add to msg_assign_job_t (Week 4): hash[HASH_LEN],
-                  has_binary, file_size, has_checkpoint */
-typedef struct {
     uint32_t worker_id;
 } msg_register_ack_t;
 
+/* MSG_S_ASSIGN_JOB. transfer_mode: 0 = PATH command (run by name),
+ * 1 = file follows in MSG_S_BINARY_DATA chunks, 2 = already cached (use hash).
+ * If has_checkpoint = 1, MSG_S_CHECKPOINT follows before any binary data. */
 typedef struct {
     uint32_t job_id;
     uint32_t cores;
     uint32_t ram_mb;
     uint32_t time_s;
     uint32_t gpu;
+    uint32_t transfer_mode;
+    uint32_t file_size;
+    uint32_t has_checkpoint;
     char     path[MAX_PATH_LEN];
+    char     hash[HASH_LEN];
 } msg_assign_job_t;
 
+/* MSG_S_BINARY_DATA: this struct, then `len` bytes of file data (len <= 64 KB per message) */
+typedef struct {
+    uint32_t job_id;
+    uint32_t len;
+} msg_binary_chunk_t;
+
+/* MSG_S_CANCEL_JOB, MSG_S_PREEMPT_JOB, MSG_S_MIGRATE_JOB */
+typedef struct {
+    uint32_t job_id;
+} msg_cancel_job_t;
 /* ---- M2: worker payloads ---- */
 
 /* MSG_W_REGISTER */
