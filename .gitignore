@@ -2,8 +2,8 @@
 /worker
 /client
 build/
-fake_sched
-/fake_sched.c
+fake_sched2
+/fake_sched2.c
 *.o
 *.d
 cache/
