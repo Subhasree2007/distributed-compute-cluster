@@ -1,8 +1,8 @@
+#include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <arpa/inet.h>
 #include "worker.h"
 #include "../../common/net.h"
 #include "../../common/discovery.h"
@@ -10,9 +10,7 @@
 
 static uint32_t g_id = 0;                /* 0 until registered */
 
-/* TODO: replace the body with the shared log_line() once log.h is available */
-static void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void wlog(const char *fmt, ...)
+void wlog(const char *fmt, ...)
 {
     char comp[32], msg[512];
     if (g_id) snprintf(comp, sizeof comp, "WORKER %u", g_id);
@@ -29,7 +27,8 @@ static void wlog(const char *fmt, ...)
 /* Discover (or use fallback), connect, register. Returns the socket or -1. */
 static int connect_and_register(const worker_cfg_t *cfg, int cores, long ram_mb)
 {
-    char ip[INET_ADDRSTRLEN]; int port;
+    char ip[INET_ADDRSTRLEN];
+    int port;
 
     wlog("Looking for scheduler via UDP discovery (port %d)...", cfg->discovery_port);
     disc_result_t r = resolve_scheduler(cfg->discovery_port,
@@ -63,19 +62,6 @@ static int connect_and_register(const worker_cfg_t *cfg, int cores, long ram_mb)
     return fd;
 }
 
-/* TODO (Week 2 onward): event loop with poll(): scheduler socket, stdin (drain),
-   heartbeat every HEARTBEAT_SEC, job output every 500 ms, wall-clock deadlines.
-   Returns when the connection is lost. */
-static void session_run(int fd)
-{
-    wlog("Heartbeat active. Waiting for jobs...");
-    uint32_t type, len;
-    static char buf[MAX_MSG_LEN];
-    while (recv_msg(fd, &type, buf, sizeof buf, &len) == 0) {
-        /* TODO: dispatch on type (MSG_S_ASSIGN_JOB, MSG_S_CANCEL_JOB, ...) */
-    }
-}
-
 int main(int argc, char **argv)
 {
     worker_cfg_t cfg;
@@ -96,10 +82,9 @@ int main(int argc, char **argv)
     for (;;) {                                   /* reconnect loop */
         int fd = connect_and_register(&cfg, cfg.cores, cfg.ram_mb);
         if (fd >= 0) {
-            session_run(fd);
+            session_run(fd, cfg.cores);          /* returns when the connection drops */
             close(fd);
             wlog("Lost connection to scheduler.");
-            /* TODO (Week 2): SIGKILL + waitpid all running jobs here */
             g_id = 0;                            /* must register again as a new worker */
         }
         sleep(2);

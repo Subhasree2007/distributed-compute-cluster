@@ -11,11 +11,12 @@ typedef struct {
     uint32_t      job_id;
     pid_t         pid;
     uint32_t      cores, ram_mb, time_s, gpu;
-    time_t        start;            /* for the wall-clock deadline */
-    off_t         out_off;          /* how much of output.log is already sent */
-    time_t        ckpt_mtime;       /* last seen checkpoint timestamp */
+    time_t        start;
+    off_t         out_off;
+    time_t        ckpt_mtime;
     uint32_t      ckpt_seq;
     uint32_t      peak_ram_mb;
+    uint32_t      cpu_ms;
     kill_reason_t killed_reason;
     char          hash[HASH_LEN];
 } job_t;
@@ -25,15 +26,19 @@ typedef struct {
     int cores; long ram_mb; int gpu; int discovery_port;
 } worker_cfg_t;
 
-int  parse_args(int argc, char **argv, worker_cfg_t *c);   /* from my earlier message */
-
+/* main.c */
+void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* args.c / capacity.c */
+int  parse_args(int argc, char **argv, worker_cfg_t *c);
+int  clamp_capacity(int *cores, long *ram_mb);
+/* session.c */
+void session_run(int fd, int cores);
 /* runner.c */
-pid_t run_job(const job_t *j);
+pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_s);
 /* diagnose.c */
 job_state_t diagnose(int wstatus, kill_reason_t r, uint32_t time_s, char *out, size_t n);
 /* telemetry.c */
 int read_job_telemetry(pid_t pid, job_telemetry_t *t);
 /* output.c */
 ssize_t read_new_output(uint32_t job_id, off_t *off, char *buf, size_t cap);
-int clamp_capacity(int *cores, long *ram_mb);
 #endif
