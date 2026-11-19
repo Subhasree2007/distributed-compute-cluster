@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "repl.h"
 #include "session.h"
 
 int main(int argc, char **argv)
@@ -29,12 +30,14 @@ int main(int argc, char **argv)
         }
     }
 
+    setvbuf(stdin, NULL, _IONBF, 0);
+
     if (session_connect(&s) < 0)
         return 1;
     if (session_login(&s) < 0)
         return 1;
 
-    /* TODO (week 2): client> prompt loop with select() over stdin + s.fd */
+    int rc = repl_run(&s);
     close(s.fd);
     return 0;
 }
