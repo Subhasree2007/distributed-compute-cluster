@@ -82,10 +82,11 @@ int main(int argc, char **argv)
     for (;;) {                                   /* reconnect loop */
         int fd = connect_and_register(&cfg, cfg.cores, cfg.ram_mb);
         if (fd >= 0) {
-            session_run(fd, cfg.cores);          /* returns when the connection drops */
+            int drained = session_run(fd, cfg.cores);   /* 1 = drained, exit */
             close(fd);
+            if (drained) return 0;
             wlog("Lost connection to scheduler.");
-            g_id = 0;                            /* must register again as a new worker */
+            g_id = 0;
         }
         sleep(2);
     }

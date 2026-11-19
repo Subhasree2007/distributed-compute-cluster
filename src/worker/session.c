@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <errno.h>
 #include "worker.h"
 #include "../../common/net.h"
 
@@ -17,6 +18,8 @@
 
 static job_t jobs[MAX_JOBS];
 static char  rbuf[MAX_MSG_LEN];            /* incoming message buffer */
+
+static int draining = 0;
 
 static job_t *find_job(uint32_t id)
 {
@@ -79,6 +82,7 @@ static void finish_job(int fd, job_t *j, int st)
 
 static void handle_assign(int fd, const char *p, uint32_t len)
 {
+    if (draining) { wlog("Draining: ignoring new job assignment"); return; }
     if (len != sizeof(msg_assign_job_t)) { wlog("Bad ASSIGN_JOB length %u", len); return; }
     msg_assign_job_t a;
     memcpy(&a, p, sizeof a);
@@ -96,10 +100,10 @@ static void handle_assign(int fd, const char *p, uint32_t len)
     /* TODO (Week 4/5): transfer_mode 1 (receive BINARY_DATA chunks), mode 2 (cache),
        and has_checkpoint (receive MSG_S_CHECKPOINT first). Do not start the job
        until everything the flags promise has arrived. */
-    // if (ntohl(a.transfer_mode) != 0 || ntohl(a.has_checkpoint) != 0) {
-    //     wlog("Job %u: transfer/checkpoint not supported yet", id);
-    //     return;
-    // }
+    if (ntohl(a.transfer_mode) != 0 || ntohl(a.has_checkpoint) != 0) {
+        wlog("Job %u: transfer/checkpoint not supported yet", id);
+        return;
+    }
 
     wlog("Job %u ASSIGNED, forking...", id);
     pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s);
@@ -184,16 +188,29 @@ static void kill_all_jobs(void)
     }
 }
 
-/* returns when the scheduler connection is lost */
-void session_run(int fd, int cores)
+static void start_drain(int fd)
+{
+    if (draining) return;
+    draining = 1;
+    wlog("Worker ALIVE -> DRAINING");
+    wlog("Draining initiated locally.");
+    send_msg(fd, MSG_W_DRAINING, NULL, 0);
+}
+
+/* Returns 1 if drained and the worker should exit, 0 if the connection was lost. */
+int session_run(int fd, int cores)
 {
     wlog("Heartbeat active. Waiting for jobs...");
-    struct pollfd p = { fd, POLLIN, 0 };
+    draining = 0;
+    drain_init();
+    struct pollfd p[2] = { { fd, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 } };
     time_t last_hb = 0;
 
     for (;;) {
-        int r = poll(&p, 1, TICK_MS);
-        if (r > 0) {
+        int r = poll(p, 2, TICK_MS);
+        if (r < 0 && errno != EINTR) break;
+
+        if (r > 0 && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             uint32_t type, len;
             if (recv_msg(fd, &type, rbuf, sizeof rbuf, &len) < 0) break;
             switch (type) {
@@ -203,12 +220,23 @@ void session_run(int fd, int cores)
             default: wlog("Ignoring message type %u", type);
             }
         }
+        if (r > 0 && (p[1].revents & (POLLIN | POLLHUP))) {
+            int d = drain_read_stdin();
+            if (d < 0) p[1].fd = -1;           /* stdin closed: stop polling it */
+            else if (d == 1) start_drain(fd);
+        }
+        if (drain_signalled()) start_drain(fd);
+
         tick(fd);
         if (time(NULL) - last_hb >= HEARTBEAT_SEC) {
             send_heartbeat(fd, cores);
             last_hb = time(NULL);
         }
-        /* TODO (Section 9): read "drain" from stdin / handle SIGINT */
+        if (draining && count_active() == 0) {
+            wlog("Drain complete (0 active jobs). Exiting gracefully.");
+            return 1;
+        }
     }
-    kill_all_jobs();                           /* connection lost: kill jobs, re-register */
+    kill_all_jobs();                           /* connection lost: kill jobs */
+    return draining;                           /* if draining, exit instead of re-registering */
 }
