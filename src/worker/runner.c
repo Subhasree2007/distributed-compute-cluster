@@ -33,7 +33,7 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
 {
     pid_t pid = fork();
     if (pid != 0) return pid;                  /* parent, or -1 */
-
+    setpgid(0, 0);                             /* own process group: Ctrl+C must not hit jobs */
     char dir[64], logf[96], ckdir[96], envval[100];
     snprintf(dir,   sizeof dir,   "/tmp/osn_job_%u", job_id);
     snprintf(logf,  sizeof logf,  "%s/output.log", dir);
