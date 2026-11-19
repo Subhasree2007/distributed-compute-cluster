@@ -31,8 +31,12 @@ void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* args.c / capacity.c */
 int  parse_args(int argc, char **argv, worker_cfg_t *c);
 int  clamp_capacity(int *cores, long *ram_mb);
-/* session.c */
-void session_run(int fd, int cores);
+/* session.c: returns 1 if the worker drained and should exit, 0 if the connection was lost */
+int session_run(int fd, int cores);
+/* drain.c */
+void drain_init(void);
+int  drain_signalled(void);
+int  drain_read_stdin(void);
 /* runner.c */
 pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_s);
 /* diagnose.c */
