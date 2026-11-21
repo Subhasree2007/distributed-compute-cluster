@@ -19,21 +19,16 @@ static void child_fail(const char *what)
     _exit(126);
 }
 
-/* TODO (transfer modes 1 and 2): copy the received/cached binary into
- * dir as "<dir>/<basename>" with mode 0755. Return 0 ok, -1 error.
- * Mode 0 (PATH command) needs no copy. */
-static int install_binary(const char *dir, const char *path)
-{
-    (void)dir; (void)path;
-    return 0;
-}
-
-/* Returns the child's pid, or -1 if fork failed. Values are host byte order. */
-pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_s)
+/* Returns the child's pid, or -1 if fork failed. Values are host byte order.
+ * from_file = 1: the binary is already in the job dir (session.c put it there),
+ * run it as ./<basename>. from_file = 0: PATH command, run by name. */
+pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_s,
+              int from_file)
 {
     pid_t pid = fork();
     if (pid != 0) return pid;                  /* parent, or -1 */
     setpgid(0, 0);                             /* own process group: Ctrl+C must not hit jobs */
+
     char dir[64], logf[96], ckdir[96], envval[100];
     snprintf(dir,   sizeof dir,   "/tmp/osn_job_%u", job_id);
     snprintf(logf,  sizeof logf,  "%s/output.log", dir);
@@ -49,8 +44,7 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
     if (mkdir(ckdir, 0755) < 0 && access(ckdir, F_OK) < 0) child_fail("mkdir checkpoint");
 
     char *pathcopy = strdup(path);
-    int has_slash = (strchr(path, '/') != NULL);
-    if (has_slash && install_binary(dir, path) < 0) child_fail("install binary");
+    if (!pathcopy) child_fail("strdup");
 
     /* output.log is created before the privilege drop; the open fd stays valid */
     int fd = open(logf, O_WRONLY | O_CREAT | O_APPEND, 0644);

@@ -1,25 +1,30 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <ftw.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <errno.h>
 #include "worker.h"
 #include "../../common/net.h"
 
-#define MAX_JOBS   64
-#define TICK_MS    500
-#define CHUNK      4096
+#define MAX_JOBS    64
+#define TICK_MS     500
+#define CHUNK       4096
+#define MAX_BINARY  (512u * 1024 * 1024)
 
 static job_t jobs[MAX_JOBS];
 static char  rbuf[MAX_MSG_LEN];            /* incoming message buffer */
+static int   draining = 0;
+static int   g_cores = 1;
 
-static int draining = 0;
+static void send_heartbeat(int fd, int cores);
 
 static job_t *find_job(uint32_t id)
 {
@@ -28,7 +33,8 @@ static job_t *find_job(uint32_t id)
     return NULL;
 }
 
-static int __attribute__((unused)) count_active(void){
+static int count_active(void)
+{
     int n = 0;
     for (int i = 0; i < MAX_JOBS; i++) n += jobs[i].active;
     return n;
@@ -80,36 +86,155 @@ static void finish_job(int fd, job_t *j, int st)
     j->active = 0;
 }
 
-static void handle_assign(int fd, const char *p, uint32_t len)
+/* ---------- receiving what ASSIGN_JOB promised ---------- */
+
+/* Keep the scheduler happy while a long transfer blocks the main loop. */
+static void keepalive(int fd)
 {
-    if (draining) { wlog("Draining: ignoring new job assignment"); return; }
-    if (len != sizeof(msg_assign_job_t)) { wlog("Bad ASSIGN_JOB length %u", len); return; }
+    static time_t last;
+    if (time(NULL) - last >= HEARTBEAT_SEC) {
+        send_heartbeat(fd, g_cores);
+        last = time(NULL);
+    }
+}
+
+static int write_file(int fd, const char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static void report_failed(int fd, uint32_t id, const char *why)
+{
+    msg_job_done_t d;
+    memset(&d, 0, sizeof d);
+    d.job_id = htonl(id);
+    d.state  = htonl(JOB_FAILED);
+    snprintf(d.diagnosis, sizeof d.diagnosis, "%s", why);
+    send_msg(fd, MSG_W_JOB_DONE, &d, sizeof d);
+    wlog("Job %u failed before start: %s", id, why);
+}
+
+/* Receive the MSG_S_CHECKPOINT that ASSIGN_JOB promised and store it as
+ * <dir>/checkpoint/state. Returns 0 ok, 1 local write failure (stream still in
+ * sync), -1 protocol error or connection lost. */
+static int recv_checkpoint(int fd, uint32_t id, const char *dir)
+{
+    uint32_t type, len;
+    if (recv_msg(fd, &type, rbuf, sizeof rbuf, &len) < 0) return -1;
+    if (type != MSG_S_CHECKPOINT || len < sizeof(msg_checkpoint_t)) return -1;
+    msg_checkpoint_t h;
+    memcpy(&h, rbuf, sizeof h);
+    uint32_t n = ntohl(h.len);
+    if (ntohl(h.job_id) != id || n != len - sizeof h || n > MAX_CKPT_LEN) return -1;
+
+    char ck[96], tmp[112], st[112];
+    snprintf(ck,  sizeof ck,  "%s/checkpoint", dir);
+    snprintf(tmp, sizeof tmp, "%s/state.tmp", ck);
+    snprintf(st,  sizeof st,  "%s/state", ck);
+    mkdir(ck, 0755);
+    int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) return 1;
+    int bad = write_file(out, rbuf + sizeof h, n) < 0;
+    bad |= close(out) < 0;
+    if (!bad && rename(tmp, st) < 0) bad = 1;
+    return bad;
+}
+
+/* Receive `size` bytes of MSG_S_BINARY_DATA chunks into `file`.
+ * Returns 0 ok, 1 local write failure (stream still in sync), -1 protocol/connection error. */
+static int recv_binary(int fd, uint32_t id, const char *file, uint32_t size)
+{
+    int out = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int bad = (out < 0);
+    if (out >= 0) fchmod(out, 0755);
+    uint32_t got = 0;
+
+    while (got < size) {
+        uint32_t type, len;
+        if (recv_msg(fd, &type, rbuf, sizeof rbuf, &len) < 0 ||
+            type != MSG_S_BINARY_DATA || len < sizeof(msg_binary_chunk_t)) {
+            if (out >= 0) close(out);
+            return -1;
+        }
+        msg_binary_chunk_t h;
+        memcpy(&h, rbuf, sizeof h);
+        uint32_t n = ntohl(h.len);
+        if (ntohl(h.job_id) != id || n == 0 || n != len - sizeof h || n > size - got) {
+            if (out >= 0) close(out);
+            return -1;
+        }
+        if (!bad && write_file(out, rbuf + sizeof h, n) < 0) bad = 1;
+        got += n;
+        keepalive(fd);
+    }
+    if (out >= 0 && close(out) < 0) bad = 1;
+    return bad;
+}
+
+/* returns 0 normally, -1 if the connection is unusable */
+static int handle_assign(int fd, const char *p, uint32_t len)
+{
+    if (draining) { wlog("Draining: ignoring new job assignment"); return 0; }
+    if (len != sizeof(msg_assign_job_t)) { wlog("Bad ASSIGN_JOB length %u", len); return 0; }
     msg_assign_job_t a;
-    memcpy(&a, p, sizeof a);
+    memcpy(&a, p, sizeof a);                   /* rbuf is reused for the data below */
     uint32_t id = ntohl(a.job_id);
 
     job_t *j = NULL;
     for (int i = 0; i < MAX_JOBS && !j; i++) if (!jobs[i].active) j = &jobs[i];
-    if (!j) { wlog("Job table full, ignoring job %u", id); return; }
+    if (!j) { wlog("Job table full, ignoring job %u", id); return 0; }
 
     memset(j, 0, sizeof *j);
     j->job_id = id;  j->cores = ntohl(a.cores);  j->ram_mb = ntohl(a.ram_mb);
     j->time_s = ntohl(a.time_s);  j->gpu = ntohl(a.gpu);
     a.path[MAX_PATH_LEN - 1] = '\0';
 
-    /* TODO (Week 4/5): transfer_mode 1 (receive BINARY_DATA chunks), mode 2 (cache),
-       and has_checkpoint (receive MSG_S_CHECKPOINT first). Do not start the job
-       until everything the flags promise has arrived. */
-    if (ntohl(a.transfer_mode) != 0 || ntohl(a.has_checkpoint) != 0) {
-        wlog("Job %u: transfer/checkpoint not supported yet", id);
-        return;
+    uint32_t mode = ntohl(a.transfer_mode), fsize = ntohl(a.file_size);
+    char dir[64];
+    snprintf(dir, sizeof dir, "/tmp/osn_job_%u", id);
+    const char *why = NULL;
+
+    if (mode > 2) why = "Unknown transfer mode";
+    if (mode == 1 && fsize > MAX_BINARY) return -1;   /* absurd size: drop the connection */
+
+    if (mode != 0 || ntohl(a.has_checkpoint))
+        mkdir(dir, 0755);
+
+    /* order fixed by the protocol: checkpoint first, then binary */
+    if (ntohl(a.has_checkpoint)) {
+        int r = recv_checkpoint(fd, id, dir);
+        if (r < 0) { cleanup_dir(id); return -1; }
+        if (r > 0 && !why) why = "Could not store checkpoint";
+    }
+    if (mode == 1) {
+        const char *slash = strrchr(a.path, '/');
+        const char *base = slash ? slash + 1 : a.path;
+        if (*base == '\0' || !strcmp(base, ".") || !strcmp(base, "..")) {
+            if (!why) why = "Bad binary name";
+            base = "bad_name";
+        }
+        char file[sizeof dir + MAX_PATH_LEN + 2];
+        snprintf(file, sizeof file, "%s/%s", dir, base);
+        int r = recv_binary(fd, id, file, fsize);
+        if (r < 0) { cleanup_dir(id); return -1; }
+        if (r > 0 && !why) why = "Could not store binary";
+        snprintf(a.path, sizeof a.path, "%s", base);
+    } else if (mode == 2 && !why) {
+        why = "Cached binaries not supported yet";    /* TODO: cache (Section 13) */
     }
 
+    if (why) { report_failed(fd, id, why); cleanup_dir(id); return 0; }
+
     wlog("Job %u ASSIGNED, forking...", id);
-    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s);
-    if (pid < 0) { wlog("fork failed for job %u", id); return; }
+    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
+    if (pid < 0) { report_failed(fd, id, "fork failed"); cleanup_dir(id); return 0; }
     j->pid = pid;  j->start = time(NULL);  j->active = 1;
-    (void)fd;
+    return 0;
 }
 
 static void handle_cancel(const char *p, uint32_t len)
@@ -172,8 +297,16 @@ static void tick(int fd)
             j->killed_reason = KR_TIMEOUT;
             kill(j->pid, SIGKILL);
         }
-        int st;
-        if (waitpid(j->pid, &st, WNOHANG) == j->pid) finish_job(fd, j, st);
+        int st = 0;
+        int r = reap_job(j, &st);
+        if (r == 1) {
+            finish_job(fd, j, st);
+        } else if (r < 0) {
+            /* child vanished: report it instead of leaving the job stuck */
+            report_failed(fd, j->job_id, "Lost track of job process");
+            cleanup_dir(j->job_id);
+            j->active = 0;
+        }
     }
 }
 
@@ -202,6 +335,7 @@ int session_run(int fd, int cores)
 {
     wlog("Heartbeat active. Waiting for jobs...");
     draining = 0;
+    g_cores = cores;
     drain_init();
     struct pollfd p[2] = { { fd, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 } };
     time_t last_hb = 0;
@@ -214,8 +348,10 @@ int session_run(int fd, int cores)
             uint32_t type, len;
             if (recv_msg(fd, &type, rbuf, sizeof rbuf, &len) < 0) break;
             switch (type) {
-            case MSG_S_ASSIGN_JOB: handle_assign(fd, rbuf, len); break;
-            case MSG_S_CANCEL_JOB: handle_cancel(rbuf, len);     break;
+            case MSG_S_ASSIGN_JOB:
+                if (handle_assign(fd, rbuf, len) < 0) goto lost;
+                break;
+            case MSG_S_CANCEL_JOB: handle_cancel(rbuf, len); break;
             /* TODO: PREEMPT (Week 4), MIGRATE (Week 5) */
             default: wlog("Ignoring message type %u", type);
             }
@@ -237,6 +373,7 @@ int session_run(int fd, int cores)
             return 1;
         }
     }
+lost:
     kill_all_jobs();                           /* connection lost: kill jobs */
     return draining;                           /* if draining, exit instead of re-registering */
 }
