@@ -3,6 +3,7 @@
 #define SCHED_WORKERS_H
 #include <stdint.h>
 #include <time.h>
+#include "jobs.h"
 #include "protocol.h"
 
 #define MAX_WORKERS     256
@@ -25,6 +26,11 @@ typedef struct {
 
 worker_t   *workers_add(int fd, uint32_t cores, uint32_t ram_mb, uint32_t gpu);
 worker_t   *workers_by_id(int id);
+worker_t   *workers_slot(int i);         /* NULL if slot i is unused */
 void        workers_set_state(worker_t *w, worker_state_t s, const char *why);
 const char *worker_state_name(worker_state_t s);
+
+/* Take / give back the resources a job holds on a worker. */
+void        workers_reserve(worker_t *w, const job_t *j);
+void        workers_release(worker_t *w, const job_t *j);
 #endif
