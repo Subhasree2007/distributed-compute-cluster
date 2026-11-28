@@ -133,6 +133,20 @@ typedef struct {
 typedef struct {
     uint32_t job_id;
 } msg_cancel_job_t;
+
+/* msg_submit_ack_t.status values */
+#define SUBMIT_OK          0
+#define SUBMIT_QUEUE_FULL  1
+#define SUBMIT_INVALID     2
+#define SUBMIT_INTERNAL    3
+
+#define MAX_EVENT_LEN 256
+/* MSG_S_EVENT: the client prints "[Event] " followed by text */
+typedef struct {
+    uint32_t job_id;              /* 0 if the event is not about one job */
+    char     text[MAX_EVENT_LEN];
+} msg_event_t;
+
 /* ---- M2: worker payloads ---- */
 
 /* MSG_W_REGISTER */
