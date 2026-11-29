@@ -54,7 +54,11 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
     dup2(fd, STDOUT_FILENO);
     dup2(fd, STDERR_FILENO);
     close(fd);
-
+    /* the job must never read the worker's terminal (SIGTTIN) or swallow "drain" */
+    int nul = open("/dev/null", O_RDONLY);
+    if (nul < 0) child_fail("open /dev/null");
+    dup2(nul, STDIN_FILENO);
+    close(nul);
     if (chdir(dir) < 0) child_fail("chdir");
 
     if (is_root) {
@@ -83,8 +87,7 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
 
     char *argv[] = { exe, NULL };
     execvp(exe, argv);
-    _exit(127);                                /* exec failed: "command not found" */
-}
+    _exit(errno == ENOENT ? 127 : 126);        /* 127 not found, 126 found but not runnable */}
 /* Non-blocking check whether the job's process has finished.
  * Returns  1: the child was reaped, *wstatus holds its wait status
  *          0: still running
