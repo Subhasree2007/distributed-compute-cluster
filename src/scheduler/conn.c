@@ -1,6 +1,7 @@
 /* Connection table and poll() event loop (owner: M1) */
 #include <poll.h>
 #include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include "conn.h"
@@ -22,7 +23,7 @@ static void conn_remove(int i)
     if (c->kind == CONN_WORKER)      handlers_worker_disconnect(c);
     else if (c->kind == CONN_CLIENT) handlers_client_disconnect(c);
     close(c->fd);
-    conns[i]   = conns[nconns - 1];
+    conns[i]    = conns[nconns - 1];
     pfds[i + 1] = pfds[nconns];
     nconns--;
 }
@@ -47,6 +48,16 @@ static int handle_conn(int i)
     if (type >= 100 && type < 200) return handlers_client_msg(c, type, rxbuf, len);
     log_line("SCHEDULER", "Unknown message type %u, closing connection", type);
     return -1;
+}
+
+int conn_send_to_user(const char *user, uint32_t type, const void *payload, uint32_t len)
+{
+    int reached = 0;
+    for (int i = 0; i < nconns; i++) {
+        if (conns[i].kind != CONN_CLIENT || strcmp(conns[i].user, user) != 0) continue;
+        if (send_msg(conns[i].fd, type, payload, len) == 0) reached++;
+    }
+    return reached;
 }
 
 void conn_run(int lfd)
