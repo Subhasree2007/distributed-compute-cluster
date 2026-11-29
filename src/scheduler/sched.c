@@ -1,10 +1,151 @@
-/* Scheduling core (owner: M1) */
+/* Scheduling pass (owner: M1).
+ * Order the QUEUED jobs, then for each one: match workers, choose one, start it. */
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "events.h"
+#include "jobs.h"
+#include "log.h"
+#include "net.h"
 #include "sched.h"
+#include "workers.h"
+
+#define AGING_SECONDS 10
 
 sched_algo_t g_algo = ALGO_FIFO;
 
+static job_t *order[MAX_JOBS];
+static time_t pass_now;
+
+/* PRIORITY: every 10 s in the queue improves priority by 1, never below 1. */
+static int effective_prio(const job_t *j)
+{
+    int p = (int)j->prio;
+    if (g_algo == ALGO_PRIORITY) p -= (int)((pass_now - j->queued_at) / AGING_SECONDS);
+    return p < 1 ? 1 : p;
+}
+
+static int cmp_jobs(const void *a, const void *b)
+{
+    const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
+    if (g_algo == ALGO_PRIORITY) {
+        int px = effective_prio(x), py = effective_prio(y);
+        if (px != py) return px < py ? -1 : 1;
+    }
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+    return 0;
+}
+
+/* Step 2: ALIVE, with enough free cores, RAM and GPUs. */
+static int qualifies(const worker_t *w, const job_t *j)
+{
+    return w->state == W_ALIVE && w->free_cores >= j->cores &&
+           w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
+}
+
+/* Step 3 tiebreak (4D): lower CPU load, then fewer running jobs.
+ * Section 13 will put "idle" and "binary cached" in front of these. */
+static int prefer(const worker_t *a, const worker_t *b)
+{
+    if (a->cpu_load != b->cpu_load) return a->cpu_load < b->cpu_load;
+    if (a->running_jobs != b->running_jobs) return a->running_jobs < b->running_jobs;
+    return a->id < b->id;
+}
+
+static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
+{
+    worker_t *best = NULL, *second = NULL;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        worker_t *w = workers_slot(i);
+        if (!w || !qualifies(w, j)) continue;
+        if (!best || prefer(w, best))            { second = best; best = w; }
+        else if (!second || prefer(w, second))   { second = w; }
+    }
+    *runner_up = second;
+    return best;
+}
+
+static void why_chosen(const worker_t *win, const worker_t *lose, char *buf, size_t n)
+{
+    if (win->cpu_load != lose->cpu_load)
+        snprintf(buf, n, "CPU %u%% vs %u%%", win->cpu_load, lose->cpu_load);
+    else if (win->running_jobs != lose->running_jobs)
+        snprintf(buf, n, "CPU tied at %u%%, %d running jobs vs %d",
+                 win->cpu_load, win->running_jobs, lose->running_jobs);
+    else
+        snprintf(buf, n, "all tied, lowest worker id");
+}
+
+/* transfer_mode 0 = the worker runs `path` by name. Binary transfer and caching
+ * (modes 1 and 2) come with Section 13. */
+static int send_assign(const worker_t *w, const job_t *j)
+{
+    msg_assign_job_t m;
+    memset(&m, 0, sizeof m);
+    m.job_id = htonl(j->id);
+    m.cores  = htonl(j->cores);
+    m.ram_mb = htonl(j->ram_mb);
+    m.time_s = htonl(j->time_s);
+    m.gpu    = htonl(j->gpu);
+    m.transfer_mode  = htonl(0);
+    m.file_size      = htonl(0);
+    m.has_checkpoint = htonl(0);
+    snprintf(m.path, sizeof m.path, "%s", j->path);
+    return send_msg(w->fd, MSG_S_ASSIGN_JOB, &m, sizeof m);
+}
+
+static void run_pass(void)
+{
+    int n = 0;
+    for (int i = 0; ; i++) {
+        job_t *j = jobs_slot(i);
+        if (!j) break;
+        if (j->state == JOB_QUEUED) order[n++] = j;
+    }
+    if (n == 0) return;
+
+    pass_now = time(NULL);
+    qsort(order, (size_t)n, sizeof order[0], cmp_jobs);          /* step 1: order */
+
+    for (int i = 0; i < n; i++) {
+        job_t *j = order[i];
+        worker_t *second;
+        worker_t *w = choose_worker(j, &second);                  /* steps 2 and 3 */
+
+        if (w && send_assign(w, j) < 0) {
+            log_line("SCHEDULER", "Could not send Job %u to Worker %d", j->id, w->id);
+            w = NULL;
+        }
+        if (!w) {                                                 /* step 4: no match */
+            if (g_algo == ALGO_FIFO) break;
+            continue;
+        }
+
+        if (second) {
+            char why[96];
+            why_chosen(w, second, why, sizeof why);
+            log_line("SCHEDULER", "Job %u -> Worker %d (chosen over %d: %s)",
+                     j->id, w->id, second->id, why);
+        } else {
+            log_line("SCHEDULER", "Job %u -> Worker %d (only qualifying worker)", j->id, w->id);
+        }
+
+        workers_reserve(w, j);
+        j->worker_id = w->id;
+        j->attempts++;
+        job_set_state(j, JOB_RUNNING, NULL);
+        if (j->attempts > 1)
+            events_to_owner(j, "Job %u (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
+        else
+            events_to_owner(j, "Job %u RUNNING on Worker %d.", j->id, w->id);
+    }
+}
+
+/* Called from the event loop after every wake-up (at least twice a second). */
 void sched_tick(void)
 {
-    /* TODO week 2: run the scheduling pass (order, match, choose, no match).
-     * TODO week 3: heartbeat timeouts (ALIVE -> SUSPECTED -> DEAD). */
+    run_pass();
+    /* TODO (4C): heartbeat timeouts (ALIVE -> SUSPECTED -> DEAD). */
 }
