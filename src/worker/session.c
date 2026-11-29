@@ -25,6 +25,11 @@ static int   draining = 0;
 static int   g_cores = 1;
 
 static void send_heartbeat(int fd, int cores);
+/* the job leads its own process group: signal the whole group so its children die too */
+static void kill_job(const job_t *j, int sig)
+{
+    if (kill(-j->pid, sig) < 0) kill(j->pid, sig);
+}
 
 static job_t *find_job(uint32_t id)
 {
@@ -65,6 +70,10 @@ static void send_output(int fd, job_t *j)
 
 static void finish_job(int fd, job_t *j, int st)
 {
+    /* Leftover background children of the job. Group only: the leader is already
+     * reaped, so its pid may belong to someone else now, but a pid is never reused
+     * while a process group with that id still has members. */
+    kill(-j->pid, SIGKILL);
     send_output(fd, j);                        /* remainder, before the report */
 
     char diag[MAX_DIAG_LEN];
@@ -245,8 +254,7 @@ static void handle_cancel(const char *p, uint32_t len)
     job_t *j = find_job(ntohl(c.job_id));
     if (!j) return;
     j->killed_reason = KR_CANCEL;
-    kill(j->pid, SIGKILL);                     /* reaped by tick() */
-}
+    kill_job(j, SIGKILL);                      /* reaped by tick() */}
 
 static void send_heartbeat(int fd, int cores)
 {
@@ -295,7 +303,7 @@ static void tick(int fd)
         if (j->killed_reason == KR_NONE &&
             difftime(time(NULL), j->start) >= j->time_s) {
             j->killed_reason = KR_TIMEOUT;
-            kill(j->pid, SIGKILL);
+            kill_job(j, SIGKILL);
         }
         int st = 0;
         int r = reap_job(j, &st);
@@ -314,7 +322,7 @@ static void kill_all_jobs(void)
 {
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].active) continue;
-        kill(jobs[i].pid, SIGKILL);
+        kill_job(&jobs[i], SIGKILL);
         waitpid(jobs[i].pid, NULL, 0);
         cleanup_dir(jobs[i].job_id);
         jobs[i].active = 0;

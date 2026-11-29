@@ -31,8 +31,9 @@ job_state_t diagnose(int st, kill_reason_t r, uint32_t time_s, char *out, size_t
     if (WIFEXITED(st)) {
         int c = WEXITSTATUS(st);
         if (c == 0) { snprintf(out, n, "Exited normally"); return JOB_COMPLETED; }
-        if (c == 127) snprintf(out, n, "Exited with code 127 (command not found)");
-        else          snprintf(out, n, "Exited with code %d", c);
+        if (c == 127)      snprintf(out, n, "Exited with code 127 (command not found)");
+        else if (c == 126) snprintf(out, n, "Exited with code 126 (cannot execute: permission denied or job setup failed)");
+        else      snprintf(out, n, "Exited with code %d", c);
         return JOB_FAILED;
     }
     if (WIFSIGNALED(st)) {

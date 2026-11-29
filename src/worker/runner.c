@@ -28,6 +28,7 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
               int from_file)
 {
     pid_t pid = fork();
+    if (pid > 0) setpgid(pid, pid);            /* parent too: no race with an early kill(-pid) */
     if (pid != 0) return pid;                  /* parent, or -1 */
     setpgid(0, 0);                             /* own process group: Ctrl+C must not hit jobs */
 
