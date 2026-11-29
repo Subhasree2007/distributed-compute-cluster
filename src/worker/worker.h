@@ -11,7 +11,7 @@ typedef struct {
     uint32_t      job_id;
     pid_t         pid;
     uint32_t      cores, ram_mb, time_s, gpu;
-    time_t        start;
+    long long     start_ms;       /* CLOCK_MONOTONIC, milliseconds */
     off_t         out_off;
     time_t        ckpt_mtime;
     uint32_t      ckpt_seq;

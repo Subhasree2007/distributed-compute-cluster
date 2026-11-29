@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "worker.h"
 #include "../../common/net.h"
@@ -25,6 +26,14 @@ static int   draining = 0;
 static int   g_cores = 1;
 
 static void send_heartbeat(int fd, int cores);
+
+/* monotonic milliseconds: not truncated to whole seconds, not moved by clock changes */
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 /* the job leads its own process group: signal the whole group so its children die too */
 static void kill_job(const job_t *j, int sig)
 {
@@ -242,7 +251,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
     wlog("Job %u ASSIGNED, forking...", id);
     pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
     if (pid < 0) { report_failed(fd, id, "fork failed"); cleanup_dir(id); return 0; }
-    j->pid = pid;  j->start = time(NULL);  j->active = 1;
+    j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;
 }
 
@@ -301,7 +310,7 @@ static void tick(int fd)
         send_output(fd, j);
 
         if (j->killed_reason == KR_NONE &&
-            difftime(time(NULL), j->start) >= j->time_s) {
+            now_ms() - j->start_ms >= (long long)j->time_s * 1000) {
             j->killed_reason = KR_TIMEOUT;
             kill_job(j, SIGKILL);
         }
