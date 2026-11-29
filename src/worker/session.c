@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "worker.h"
 #include "../../common/net.h"
@@ -25,6 +26,19 @@ static int   draining = 0;
 static int   g_cores = 1;
 
 static void send_heartbeat(int fd, int cores);
+
+/* monotonic milliseconds: not truncated to whole seconds, not moved by clock changes */
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+/* the job leads its own process group: signal the whole group so its children die too */
+static void kill_job(const job_t *j, int sig)
+{
+    if (kill(-j->pid, sig) < 0) kill(j->pid, sig);
+}
 
 static job_t *find_job(uint32_t id)
 {
@@ -65,6 +79,10 @@ static void send_output(int fd, job_t *j)
 
 static void finish_job(int fd, job_t *j, int st)
 {
+    /* Leftover background children of the job. Group only: the leader is already
+     * reaped, so its pid may belong to someone else now, but a pid is never reused
+     * while a process group with that id still has members. */
+    kill(-j->pid, SIGKILL);
     send_output(fd, j);                        /* remainder, before the report */
 
     char diag[MAX_DIAG_LEN];
@@ -233,7 +251,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
     wlog("Job %u ASSIGNED, forking...", id);
     pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
     if (pid < 0) { report_failed(fd, id, "fork failed"); cleanup_dir(id); return 0; }
-    j->pid = pid;  j->start = time(NULL);  j->active = 1;
+    j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;
 }
 
@@ -245,8 +263,7 @@ static void handle_cancel(const char *p, uint32_t len)
     job_t *j = find_job(ntohl(c.job_id));
     if (!j) return;
     j->killed_reason = KR_CANCEL;
-    kill(j->pid, SIGKILL);                     /* reaped by tick() */
-}
+    kill_job(j, SIGKILL);                      /* reaped by tick() */}
 
 static void send_heartbeat(int fd, int cores)
 {
@@ -293,9 +310,9 @@ static void tick(int fd)
         send_output(fd, j);
 
         if (j->killed_reason == KR_NONE &&
-            difftime(time(NULL), j->start) >= j->time_s) {
+            now_ms() - j->start_ms >= (long long)j->time_s * 1000) {
             j->killed_reason = KR_TIMEOUT;
-            kill(j->pid, SIGKILL);
+            kill_job(j, SIGKILL);
         }
         int st = 0;
         int r = reap_job(j, &st);
@@ -314,7 +331,7 @@ static void kill_all_jobs(void)
 {
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].active) continue;
-        kill(jobs[i].pid, SIGKILL);
+        kill_job(&jobs[i], SIGKILL);
         waitpid(jobs[i].pid, NULL, 0);
         cleanup_dir(jobs[i].job_id);
         jobs[i].active = 0;

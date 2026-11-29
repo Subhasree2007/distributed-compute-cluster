@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <signal.h>
 #include "worker.h"
 #include "../../common/net.h"
 #include "../../common/discovery.h"
@@ -70,6 +71,7 @@ int main(int argc, char **argv)
                         "[-gpu <n>] [-discovery-port <port>]\n", argv[0]);
         return 1;
     }
+    signal(SIGPIPE, SIG_IGN);   /* macOS has no MSG_NOSIGNAL: a dead scheduler must not kill us */
     if (geteuid() != 0)
         fprintf(stderr, "[WORKER] WARNING: not running as root; jobs will run "
                         "without privilege-dropping.\n");
