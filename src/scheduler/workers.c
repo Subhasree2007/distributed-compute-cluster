@@ -44,6 +44,11 @@ worker_t *workers_by_id(int id)
     return NULL;
 }
 
+worker_t *workers_slot(int i)
+{
+    return (i >= 0 && i < MAX_WORKERS && table[i].in_use) ? &table[i] : NULL;
+}
+
 void workers_set_state(worker_t *w, worker_state_t s, const char *why)
 {
     if (w->state == s) return;
@@ -51,4 +56,20 @@ void workers_set_state(worker_t *w, worker_state_t s, const char *why)
              worker_state_name(w->state), worker_state_name(s),
              why ? " " : "", why ? why : "");
     w->state = s;
+}
+
+void workers_reserve(worker_t *w, const job_t *j)
+{
+    w->free_cores -= j->cores;
+    w->free_ram   -= j->ram_mb;
+    w->free_gpu   -= j->gpu;
+    w->running_jobs++;
+}
+
+void workers_release(worker_t *w, const job_t *j)
+{
+    w->free_cores += j->cores; if (w->free_cores > w->total_cores) w->free_cores = w->total_cores;
+    w->free_ram   += j->ram_mb; if (w->free_ram   > w->total_ram)   w->free_ram   = w->total_ram;
+    w->free_gpu   += j->gpu;   if (w->free_gpu   > w->total_gpu)   w->free_gpu   = w->total_gpu;
+    if (w->running_jobs > 0) w->running_jobs--;
 }
