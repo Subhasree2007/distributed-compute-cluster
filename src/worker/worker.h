@@ -13,8 +13,10 @@ typedef struct {
     uint32_t      cores, ram_mb, time_s, gpu;
     long long     start_ms;       /* CLOCK_MONOTONIC, milliseconds */
     off_t         out_off;
+    ino_t         ckpt_ino;       /* last checkpoint seen: inode, mtime and size */
     time_t        ckpt_mtime;
-    uint32_t      ckpt_seq;
+    off_t         ckpt_size;
+    uint32_t      ckpt_seq;       /* number of the last checkpoint sent */
     uint32_t      peak_ram_mb;
     uint32_t      cpu_ms;
     kill_reason_t killed_reason;
