@@ -88,8 +88,9 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
 
     char *argv[] = { exe, NULL };
     execvp(exe, argv);
-    _exit(errno == ENOENT ? 127 : 126);        /* 127 not found, 126 found but not runnable */}
-/* Non-blocking check whether the job's process has finished.
+    _exit(errno == ENOENT ? 127 : 126);        /* 127 not found, 126 found but not runnable */
+}
+    /* Non-blocking check whether the job's process has finished.
  * Returns  1: the child was reaped, *wstatus holds its wait status
  *          0: still running
  *         -1: waitpid failed (e.g. ECHILD: no such child); errno is set
