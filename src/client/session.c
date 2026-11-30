@@ -3,8 +3,11 @@
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "discovery.h"
 #include "net.h"
+
+#define RECONNECT_DELAY_S 2
 
 int username_valid(const char *s)
 {
@@ -28,12 +31,12 @@ int prompt_username(char *out, size_t cap)
         printf("Username: ");
         fflush(stdout);
         if (fgets(line, sizeof line, stdin) == NULL)
-            return -1;                               /* EOF / Ctrl+D */
+            return -1;                               
 
         size_t n = strcspn(line, "\r\n");
         int complete = (line[n] != '\0') || feof(stdin);
-        if (!complete) {                             /* line longer than buffer: */
-            int ch;                                  /* throw away the rest      */
+        if (!complete) {                             
+            int ch;                                  
             while ((ch = getchar()) != '\n' && ch != EOF)
                 ;
         }
@@ -78,13 +81,11 @@ int session_login(session_t *s)
 {
     if (s->user[0] != '\0' && !username_valid(s->user)) {
         fprintf(stderr, "[Client] Invalid username '%s'.\n", s->user);
-        s->user[0] = '\0';                           /* fall back to the prompt */
+        s->user[0] = '\0';                           
     }
     if (s->user[0] == '\0' && prompt_username(s->user, sizeof s->user) < 0)
         return -1;
 
-    /* The scheduler requires exactly sizeof(msg_login_t) bytes, so always send
-     * the full zero-padded struct, never just strlen(name)+1 bytes. */
     msg_login_t l;
     memset(&l, 0, sizeof l);
     snprintf(l.username, sizeof l.username, "%s", s->user);
@@ -95,4 +96,23 @@ int session_login(session_t *s)
     }
     printf("Logged in as %s.\n", s->user);
     return 0;
+}
+
+int session_reconnect(session_t *s)
+{
+    if (s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+    for (int attempt = 1; ; attempt++) {
+        printf("[Client] Reconnecting (attempt %d), press Ctrl+C to give up...\n", attempt);
+        fflush(stdout);
+        if (session_connect(s) == 0) {
+            if (session_login(s) == 0)       
+                return 0;
+            close(s->fd);                   
+            s->fd = -1;
+        }
+        sleep(RECONNECT_DELAY_S);
+    }
 }
