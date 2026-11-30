@@ -268,14 +268,19 @@ static int handle_assign(int fd, const char *p, uint32_t len)
     return 0;
 }
 
-static void handle_cancel(const char *p, uint32_t len)
+/* CANCEL and PREEMPT: SIGKILL the job now. tick() reaps it and finish_job()
+ * reports CANCELLED (cancel) or QUEUED (preempt, no attempt used); see diagnose(). */
+static void handle_stop(const char *p, uint32_t len, kill_reason_t why)
 {
     if (len != sizeof(msg_cancel_job_t)) return;
     msg_cancel_job_t c;
     memcpy(&c, p, sizeof c);
     job_t *j = find_job(ntohl(c.job_id));
     if (!j) return;
-    j->killed_reason = KR_CANCEL;
+    /* first reason wins, except that a pending migration can still be overridden */
+    if (j->killed_reason != KR_NONE && j->killed_reason != KR_MIGRATE) return;
+    j->killed_reason = why;
+    wlog("Job %u: %s, killing", j->job_id, why == KR_PREEMPT ? "preempted" : "cancel requested");
     kill_job(j, SIGKILL);                      /* reaped by tick() */
 }
 
@@ -382,10 +387,11 @@ int session_run(int fd, int cores)
             case MSG_S_ASSIGN_JOB:
                 if (handle_assign(fd, rbuf, len) < 0) goto lost;
                 break;
-            case MSG_S_CANCEL_JOB: handle_cancel(rbuf, len); break;
+            case MSG_S_CANCEL_JOB:  handle_stop(rbuf, len, KR_CANCEL);  break;
+            case MSG_S_PREEMPT_JOB: handle_stop(rbuf, len, KR_PREEMPT); break;
             case MSG_S_CHECKPOINT:                 /* data for an assignment we rejected */
             case MSG_S_BINARY_DATA: break;
-            /* TODO: PREEMPT (Week 4), MIGRATE (Week 5) */
+            /* TODO: MIGRATE (Week 5) */
             default: wlog("Ignoring message type %u", type);
             }
         }
