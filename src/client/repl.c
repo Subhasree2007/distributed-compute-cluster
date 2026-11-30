@@ -37,7 +37,7 @@ int repl_run(session_t *s)
         while (!pending) {
             char *nl = memchr(inbuf, '\n', inlen);
             if (nl == NULL) {
-                if (inlen == sizeof inbuf) {        /* one giant line: drop it */
+                if (inlen == sizeof inbuf) {        
                     printf("[Client] Line too long, ignored.\n");
                     inlen = 0;
                     ui_prompt();
@@ -62,7 +62,7 @@ int repl_run(session_t *s)
         }
         if (eof && !pending) {
             if (isatty(STDIN_FILENO))
-                putchar('\n');                      /* leave the shell prompt on its own line */
+                putchar('\n');                     
             return 0;
         }
 
@@ -99,7 +99,6 @@ int repl_run(session_t *s)
             continue;
         }
 
-        /* 3. Keyboard input: just buffer it; step 1 runs the lines. */
         if (FD_ISSET(STDIN_FILENO, &rs)) {
             ssize_t n = read(STDIN_FILENO, inbuf + inlen, sizeof inbuf - inlen);
             if (n > 0) {
@@ -114,10 +113,26 @@ int repl_run(session_t *s)
         
         if (FD_ISSET(s->fd, &rs)) {
             uint32_t type, len;
-            if (recv_msg(s->fd, &type, msg, sizeof msg, &len) != 0) {
+            int rc = recv_msg(s->fd, &type, msg, sizeof msg, &len);
+            if (rc == -2) {                         
+                ui_async_begin();
+                printf("[Client] Ignored a message that was too large to handle.\n");
+                if (!pending)
+                    ui_prompt();
+                continue;
+            }
+            if (rc != 0) {
                 ui_async_begin();
                 printf("[Client] Connection to scheduler lost.\n");
-                return 1;
+                if (pending) {
+                    pending = 0;
+                    printf("[Client] No reply was received for your last command; "
+                           "it may or may not have been processed.\n");
+                }
+                if (session_reconnect(s) < 0)
+                    return 1;
+                ui_prompt();
+                continue;
             }
             switch (type) {
             case MSG_S_EVENT:
