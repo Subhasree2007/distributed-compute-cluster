@@ -1,6 +1,7 @@
 /* Scheduler connection and login. Owner: M3 */
 #include "session.h"
 #include <arpa/inet.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -8,6 +9,24 @@
 #include "net.h"
 
 #define RECONNECT_DELAY_S 2
+
+volatile sig_atomic_t g_sigint;
+
+static void on_sigint(int sig)
+{
+    (void)sig;
+    g_sigint = 1;
+}
+
+void session_install_sigint(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;                 /* no SA_RESTART: blocking calls return EINTR */
+    sigaction(SIGINT, &sa, NULL);
+}
 
 int username_valid(const char *s)
 {
@@ -104,13 +123,18 @@ int session_reconnect(session_t *s)
         close(s->fd);
         s->fd = -1;
     }
+    g_sigint = 0;
     for (int attempt = 1; ; attempt++) {
+        if (g_sigint) {
+            printf("[Client] Gave up reconnecting.\n");
+            return -1;
+        }
         printf("[Client] Reconnecting (attempt %d), press Ctrl+C to give up...\n", attempt);
         fflush(stdout);
         if (session_connect(s) == 0) {
-            if (session_login(s) == 0)       
+            if (session_login(s) == 0)
                 return 0;
-            close(s->fd);                   
+            close(s->fd);
             s->fd = -1;
         }
         sleep(RECONNECT_DELAY_S);
