@@ -7,6 +7,15 @@
 #include "repl.h"
 #include "session.h"
 
+static int parse_port(const char *s)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 1 || v > 65535)
+        return -1;
+    return (int)v;
+}
+
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -20,10 +29,18 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "-user") == 0 && i + 1 < argc) {
             snprintf(s.user, sizeof s.user, "%s", argv[++i]);
         } else if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
-            s.disc_port = atoi(argv[++i]);
+            s.disc_port = parse_port(argv[++i]);
+            if (s.disc_port < 0) {
+                fprintf(stderr, "[Client] Invalid discovery port '%s'.\n", argv[i]);
+                return 1;
+            }
         } else if (argv[i][0] != '-' && s.fb_ip == NULL && i + 1 < argc) {
             s.fb_ip = argv[i];
-            s.fb_port = atoi(argv[++i]);
+            s.fb_port = parse_port(argv[++i]);
+            if (s.fb_port < 0) {
+                fprintf(stderr, "[Client] Invalid scheduler port '%s'.\n", argv[i]);
+                return 1;
+            }
         } else {
             fprintf(stderr, "Usage: %s [<ip> <port>] [-user <name>] [-discovery-port <port>]\n", argv[0]);
             return 1;
@@ -39,5 +56,5 @@ int main(int argc, char **argv)
 
     int rc = repl_run(&s);
     close(s.fd);
-    return 0;
+    return rc;
 }
