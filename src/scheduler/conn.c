@@ -1,4 +1,5 @@
 /* Connection table and poll() event loop (owner: M1) */
+#include <arpa/inet.h>
 #include <poll.h>
 #include <stdint.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "sched.h"
 
 #define MAX_CONNS 256
+#define LOG_CHUNK 32768
 
 static conn_t        conns[MAX_CONNS];
 static struct pollfd pfds[MAX_CONNS + 1];     /* pfds[0] = listener, pfds[i+1] = conns[i] */
@@ -58,6 +60,38 @@ int conn_send_to_user(const char *user, uint32_t type, const void *payload, uint
         if (send_msg(conns[i].fd, type, payload, len) == 0) reached++;
     }
     return reached;
+}
+
+void conn_send_log(const conn_t *c, uint32_t job_id, const char *data, uint32_t len, uint32_t flags)
+{
+    static uint8_t buf[sizeof(msg_log_data_t) + LOG_CHUNK] __attribute__((aligned(8)));
+    if (len == 0 && !(flags & LOG_END)) return;
+    do {
+        uint32_t n = len > LOG_CHUNK ? LOG_CHUNK : len;
+        int last = (len - n) == 0;
+        msg_log_data_t h = { htonl(job_id), htonl(n), htonl(last ? flags : 0) };
+        memcpy(buf, &h, sizeof h);
+        if (n) memcpy(buf + sizeof h, data, n);
+        if (send_msg(c->fd, MSG_S_LOG_DATA, buf, (uint32_t)sizeof h + n) < 0) return;
+        data += n;
+        len  -= n;
+    } while (len > 0);
+}
+
+void conn_forward_log(uint32_t job_id, const char *data, uint32_t len, uint32_t flags)
+{
+    for (int i = 0; i < nconns; i++) {
+        if (conns[i].kind != CONN_CLIENT || conns[i].follow_job != job_id) continue;
+        conn_send_log(&conns[i], job_id, data, len, flags);
+        if (flags & LOG_END) conns[i].follow_job = 0;
+    }
+}
+
+void conn_close_fd(int fd)
+{
+    for (int i = 0; i < nconns; i++) {
+        if (conns[i].fd == fd) { conn_remove(i); return; }
+    }
 }
 
 void conn_run(int lfd)
