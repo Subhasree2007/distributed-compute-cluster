@@ -59,6 +59,15 @@ typedef enum {
     MSG_C_NODES,
     MSG_S_SUBMIT_ACK,
     MSG_S_EVENT,
+    MSG_C_MIGRATE,          /* msg_job_ref_t */
+    MSG_C_CRONS,            /* no payload */
+    MSG_C_CANCEL_CRON,      /* msg_cron_ref_t */
+    MSG_C_LOGS_STOP,        /* msg_job_ref_t: stop following */
+    MSG_S_NODES,            /* msg_nodes_t, then count x msg_node_t */
+    MSG_S_STATUS,           /* msg_status_t */
+    MSG_S_REPLY,            /* msg_reply_t: result of cancel, migrate, cancel-cron, errors */
+    MSG_S_LOG_DATA,         /* msg_log_data_t, then len bytes of output */
+    MSG_S_CRONS,            /* msg_crons_t, then count x msg_cron_t */
     
 
     /* scheduler -> worker  */
@@ -88,6 +97,9 @@ typedef struct {
     char username[MAX_USERNAME];
 } msg_login_t;
 
+/* MSG_C_SUBMIT. Zero the whole struct before filling it. */
+#define MAX_SUBMIT_DEPS 32
+#define DEP_GROUP_FLAG  0x80000000u   /* in deps[]: low bits are a group id, not a job id */
 typedef struct {
     char     path[MAX_PATH_LEN];
     uint32_t cores;
@@ -95,6 +107,11 @@ typedef struct {
     uint32_t time_s;
     uint32_t prio;
     uint32_t gpu;
+    uint32_t preemptible;             /* 0 or 1 */
+    uint32_t group_id;                /* 0 = no group */
+    uint32_t every_s;                 /* 0 = normal job, else recurring template */
+    uint32_t ndeps;                   /* used entries in deps[] */
+    uint32_t deps[MAX_SUBMIT_DEPS];   /* job id, or DEP_GROUP_FLAG | group id */
 } msg_submit_t;
 
 typedef struct {
@@ -146,6 +163,80 @@ typedef struct {
     uint32_t job_id;              /* 0 if the event is not about one job */
     char     text[MAX_EVENT_LEN];
 } msg_event_t;
+
+/* ---- M1: client requests and replies ---- */
+#define SUBMIT_BAD_DEP 4              /* unknown job or group id in deps */
+#define SUBMIT_OK_CRON 5              /* ack job_id is the template id */
+
+/* MSG_C_STATUS, MSG_C_CANCEL, MSG_C_MIGRATE, MSG_C_LOGS_STOP */
+typedef struct {
+    uint32_t job_id;
+} msg_job_ref_t;
+
+/* MSG_C_NODES has no payload. MSG_S_NODES: msg_nodes_t, then count x msg_node_t */
+typedef struct {
+    uint32_t count;
+} msg_nodes_t;
+
+typedef struct {
+    uint32_t worker_id;
+    uint32_t state;                   /* worker_state_t */
+    uint32_t total_cores, free_cores;
+    uint32_t total_ram,   free_ram;
+    uint32_t total_gpu,   free_gpu;
+    uint32_t running_jobs;
+} msg_node_t;
+
+/* MSG_S_STATUS. If found is 0 the other fields are zero. */
+typedef struct {
+    uint32_t found;
+    uint32_t job_id, state, worker_id, attempts, prio;
+    uint32_t cores, ram_mb, gpu, time_s;
+    uint32_t cur_ram_mb, page_faults, cpu_time_ms, peak_ram_mb;
+    uint32_t ckpt_seq, ckpt_size, ckpt_age_s;
+    int32_t  exit_code;
+    char     user[MAX_USERNAME];
+    char     path[MAX_PATH_LEN];
+    char     diagnosis[MAX_DIAG_LEN];
+} msg_status_t;
+
+/* MSG_S_REPLY: ok = 1 or 0, the client prints text either way */
+typedef struct {
+    int32_t ok;
+    char    text[MAX_EVENT_LEN];
+} msg_reply_t;
+
+/* MSG_C_LOGS. Reply: a series of MSG_S_LOG_DATA, the last one with LOG_END set. */
+typedef struct {
+    uint32_t job_id;
+    uint32_t follow;                  /* 0 = what is buffered so far, 1 = keep following */
+} msg_logs_req_t;
+
+#define LOG_END 1u
+/* MSG_S_LOG_DATA: this struct, then `len` bytes of output text */
+typedef struct {
+    uint32_t job_id;
+    uint32_t len;
+    uint32_t flags;                   /* LOG_END = the job finished, nothing more follows */
+} msg_log_data_t;
+
+/* MSG_C_CANCEL_CRON */
+typedef struct {
+    uint32_t template_id;
+} msg_cron_ref_t;
+
+/* MSG_C_CRONS has no payload. MSG_S_CRONS: msg_crons_t, then count x msg_cron_t */
+typedef struct {
+    uint32_t count;
+} msg_crons_t;
+
+typedef struct {
+    uint32_t template_id;
+    uint32_t every_s;
+    uint32_t runs;
+    char     user[MAX_USERNAME];
+    char     path[MAX_PATH_LEN];
+} msg_cron_t;
 
 /* ---- M2: worker payloads ---- */
 
