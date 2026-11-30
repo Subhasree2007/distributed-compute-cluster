@@ -126,15 +126,18 @@ static int write_file(int fd, const char *p, size_t n)
     return 0;
 }
 
-static void report_failed(int fd, uint32_t id, const char *why)
+/* JOB_DONE for a job that never started. state JOB_FAILED = the job itself is bad,
+ * JOB_QUEUED = not the job's fault (draining, table full): requeue, no attempt used. */
+static void report_done(int fd, uint32_t id, job_state_t state, const char *why)
 {
     msg_job_done_t d;
     memset(&d, 0, sizeof d);
     d.job_id = htonl(id);
-    d.state  = htonl(JOB_FAILED);
+    d.state  = htonl((uint32_t)state);
     snprintf(d.diagnosis, sizeof d.diagnosis, "%s", why);
     send_msg(fd, MSG_W_JOB_DONE, &d, sizeof d);
-    wlog("Job %u failed before start: %s", id, why);
+    if (state == JOB_QUEUED) wlog("Job %u rejected, handed back to scheduler: %s", id, why);
+    else                     wlog("Job %u failed before start: %s", id, why);
 }
 
 /* Receive the MSG_S_CHECKPOINT that ASSIGN_JOB promised and store it as
@@ -197,15 +200,25 @@ static int recv_binary(int fd, uint32_t id, const char *file, uint32_t size)
 /* returns 0 normally, -1 if the connection is unusable */
 static int handle_assign(int fd, const char *p, uint32_t len)
 {
-    if (draining) { wlog("Draining: ignoring new job assignment"); return 0; }
-    if (len != sizeof(msg_assign_job_t)) { wlog("Bad ASSIGN_JOB length %u", len); return 0; }
+    if (len != sizeof(msg_assign_job_t)) {
+        wlog("Bad ASSIGN_JOB length %u", len);  /* no job id to answer: protocol error */
+        return -1;
+    }
     msg_assign_job_t a;
     memcpy(&a, p, sizeof a);                   /* rbuf is reused for the data below */
     uint32_t id = ntohl(a.job_id);
 
+    /* Never drop an assignment silently: the scheduler would think it is RUNNING forever.
+     * Any checkpoint/binary messages that follow are skipped by the main loop. */
+    if (draining)     { report_done(fd, id, JOB_QUEUED, "Worker is draining"); return 0; }
+    if (find_job(id)) { wlog("Job %u is already running here, ignoring duplicate", id); return 0; }
     job_t *j = NULL;
     for (int i = 0; i < MAX_JOBS && !j; i++) if (!jobs[i].active) j = &jobs[i];
-    if (!j) { wlog("Job table full, ignoring job %u", id); return 0; }
+    if (!j)           { report_done(fd, id, JOB_QUEUED, "Worker job table full"); return 0; }
+
+    /* job ids restart at 1 when the scheduler restarts: never reuse an old dir's
+     * output.log or checkpoint/state */
+    cleanup_dir(id);
 
     memset(j, 0, sizeof *j);
     j->job_id = id;  j->cores = ntohl(a.cores);  j->ram_mb = ntohl(a.ram_mb);
@@ -246,11 +259,11 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         why = "Cached binaries not supported yet";    /* TODO: cache (Section 13) */
     }
 
-    if (why) { report_failed(fd, id, why); cleanup_dir(id); return 0; }
+    if (why) { report_done(fd, id, JOB_FAILED, why); cleanup_dir(id); return 0; }
 
     wlog("Job %u ASSIGNED, forking...", id);
     pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
-    if (pid < 0) { report_failed(fd, id, "fork failed"); cleanup_dir(id); return 0; }
+    if (pid < 0) { report_done(fd, id, JOB_FAILED, "fork failed"); cleanup_dir(id); return 0; }
     j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;
 }
@@ -263,7 +276,8 @@ static void handle_cancel(const char *p, uint32_t len)
     job_t *j = find_job(ntohl(c.job_id));
     if (!j) return;
     j->killed_reason = KR_CANCEL;
-    kill_job(j, SIGKILL);                      /* reaped by tick() */}
+    kill_job(j, SIGKILL);                      /* reaped by tick() */
+}
 
 static void send_heartbeat(int fd, int cores)
 {
@@ -320,7 +334,7 @@ static void tick(int fd)
             finish_job(fd, j, st);
         } else if (r < 0) {
             /* child vanished: report it instead of leaving the job stuck */
-            report_failed(fd, j->job_id, "Lost track of job process");
+            report_done(fd, j->job_id, JOB_FAILED, "Lost track of job process");
             cleanup_dir(j->job_id);
             j->active = 0;
         }
@@ -369,6 +383,8 @@ int session_run(int fd, int cores)
                 if (handle_assign(fd, rbuf, len) < 0) goto lost;
                 break;
             case MSG_S_CANCEL_JOB: handle_cancel(rbuf, len); break;
+            case MSG_S_CHECKPOINT:                 /* data for an assignment we rejected */
+            case MSG_S_BINARY_DATA: break;
             /* TODO: PREEMPT (Week 4), MIGRATE (Week 5) */
             default: wlog("Ignoring message type %u", type);
             }
