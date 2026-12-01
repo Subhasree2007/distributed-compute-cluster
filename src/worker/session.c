@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -39,6 +40,17 @@ static long long now_ms(void)
 static void kill_job(const job_t *j, int sig)
 {
     if (kill(-j->pid, sig) < 0) kill(j->pid, sig);
+}
+
+/* refresh a running job's RAM / page faults / CPU and keep its peak RAM */
+static void update_telemetry(job_t *j)
+{
+    job_telemetry_t x = {0};
+    if (read_job_telemetry(j->pid, &x) < 0) return;    /* already exited: keep old values */
+    j->cur_ram_mb  = x.cur_ram_mb;
+    j->page_faults = x.page_faults;
+    j->cpu_ms      = x.cpu_time_ms;
+    if (x.cur_ram_mb > j->peak_ram_mb) j->peak_ram_mb = x.cur_ram_mb;
 }
 
 static job_t *find_job(uint32_t id)
@@ -141,7 +153,7 @@ static void check_checkpoint(int fd, job_t *j)
     wlog("Job %u checkpoint #%u sent (%zu bytes)", j->job_id, j->ckpt_seq, got);
 }
 
-static void finish_job(int fd, job_t *j, int st)
+static void finish_job(int fd, job_t *j, int st, const struct rusage *ru)
 {
     /* Leftover background children of the job. Group only: the leader is already
      * reaped, so its pid may belong to someone else now, but a pid is never reused
@@ -149,6 +161,18 @@ static void finish_job(int fd, job_t *j, int st)
     kill(-j->pid, SIGKILL);
     send_output(fd, j);                        /* remainder, before the report */
     check_checkpoint(fd, j);                   /* e.g. the last one, written on SIGTERM */
+
+    /* final numbers from wait4(): exact even for jobs shorter than one sample */
+#ifdef __APPLE__
+    uint32_t peak = (uint32_t)(ru->ru_maxrss / (1024 * 1024));   /* bytes on macOS */
+#else
+    uint32_t peak = (uint32_t)(ru->ru_maxrss / 1024);            /* KB on Linux */
+#endif
+    if (peak > j->peak_ram_mb) j->peak_ram_mb = peak;
+    uint32_t cpu = (uint32_t)((ru->ru_utime.tv_sec + ru->ru_stime.tv_sec) * 1000 +
+                              (ru->ru_utime.tv_usec + ru->ru_stime.tv_usec) / 1000);
+    if (cpu > j->cpu_ms) j->cpu_ms = cpu;
+
     char diag[MAX_DIAG_LEN];
     job_state_t s = diagnose(st, j->killed_reason, j->time_s, diag, sizeof diag);
 
@@ -378,17 +402,11 @@ static void send_heartbeat(int fd, int cores)
 
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].active) continue;
-        job_telemetry_t x = {0};
-        if (read_job_telemetry(jobs[i].pid, &x) == 0) {
-            if (x.cur_ram_mb > jobs[i].peak_ram_mb) jobs[i].peak_ram_mb = x.cur_ram_mb;
-            jobs[i].cpu_ms = x.cpu_time_ms;
-        } else {
-            x.cur_ram_mb = jobs[i].peak_ram_mb;  x.cpu_time_ms = jobs[i].cpu_ms;
-        }
+        job_telemetry_t x;                     /* sampled in tick(), just packed here */
         x.job_id      = htonl(jobs[i].job_id);
-        x.cur_ram_mb  = htonl(x.cur_ram_mb);
-        x.page_faults = htonl(x.page_faults);
-        x.cpu_time_ms = htonl(x.cpu_time_ms);
+        x.cur_ram_mb  = htonl(jobs[i].cur_ram_mb);
+        x.page_faults = htonl(jobs[i].page_faults);
+        x.cpu_time_ms = htonl(jobs[i].cpu_ms);
         t[n++] = x;
     }
 
@@ -413,6 +431,7 @@ static void tick(int fd)
 
         send_output(fd, j);
         check_checkpoint(fd, j);
+        update_telemetry(j);
         if (j->kill_at_ms && now_ms() >= j->kill_at_ms) {
             wlog("Job %u still running after SIGTERM, sending SIGKILL", j->job_id);
             kill_job(j, SIGKILL);
@@ -424,9 +443,11 @@ static void tick(int fd)
             kill_job(j, SIGKILL);
         }
         int st = 0;
-        int r = reap_job(j, &st);
+        struct rusage ru;
+        memset(&ru, 0, sizeof ru);
+        int r = reap_job(j, &st, &ru);
         if (r == 1) {
-            finish_job(fd, j, st);
+            finish_job(fd, j, st, &ru);
         } else if (r < 0) {
             /* child vanished: report it instead of leaving the job stuck */
             report_done(fd, j->job_id, JOB_FAILED, "Lost track of job process");

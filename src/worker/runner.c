@@ -95,10 +95,10 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
  *          0: still running
  *         -1: waitpid failed (e.g. ECHILD: no such child); errno is set
  * Does not touch the job: the caller marks it inactive after sending the report. */
-int reap_job(const job_t *job, int *wstatus)
+int reap_job(const job_t *job, int *wstatus, struct rusage *ru)
 {
     for (;;) {
-        pid_t r = waitpid(job->pid, wstatus, WNOHANG);
+        pid_t r = wait4(job->pid, wstatus, WNOHANG, ru);   /* ru: peak RSS + CPU of the child */
         if (r == job->pid) return 1;
         if (r == 0)        return 0;
         if (errno == EINTR) continue;          /* interrupted by a signal: retry */
