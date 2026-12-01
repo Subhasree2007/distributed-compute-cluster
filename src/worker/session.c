@@ -21,6 +21,7 @@
 #define CHUNK       4096
 #define MAX_BINARY  (512u * 1024 * 1024)
 #define MIGRATE_GRACE_MS 2000         /* SIGTERM, then SIGKILL this much later */
+#define MAX_CACHE_REPORT 1024
 
 static job_t jobs[MAX_JOBS];
 static char  rbuf[MAX_MSG_LEN];            /* incoming message buffer */
@@ -286,6 +287,40 @@ static int recv_binary(int fd, uint32_t id, const char *file, uint32_t size)
     return bad;
 }
 
+/* ---------- executable cache (Section 13) ---------- */
+
+/* Tell the scheduler every program hash in the cache folder. */
+static void send_cache_report(int fd)
+{
+    static char buf[sizeof(msg_cache_report_t) + MAX_CACHE_REPORT * HASH_LEN];
+    char (*hashes)[HASH_LEN] = (char (*)[HASH_LEN])(buf + sizeof(msg_cache_report_t));
+    int n = cache_list(hashes, MAX_CACHE_REPORT);
+    msg_cache_report_t r = { htonl((uint32_t)n) };
+    memcpy(buf, &r, sizeof r);
+    send_msg(fd, MSG_W_CACHE_REPORT, buf, (uint32_t)(sizeof r + (size_t)n * HASH_LEN));
+    wlog("Cache report sent: %d program(s)", n);
+}
+/* Is a running job using this cached program? Those are never evicted. */
+static int hash_in_use(const char *hash)
+{
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i].active && strcmp(jobs[i].hash, hash) == 0) return 1;
+    return 0;
+}
+/* Mode 1: keep a copy of the program that just arrived, then make room. */
+static void cache_keep(int fd, job_t *j, const char *file, const char *name, const char *hash)
+{
+    if (!cache_hash_ok(hash)) return;          /* no hash: the scheduler is not caching it */
+    if (cache_store(file, name, hash) < 0) {
+        wlog("Job %u: could not store %s in the cache", j->job_id, name);
+        return;
+    }
+    snprintf(j->hash, sizeof j->hash, "%s", hash);
+    wlog("Job %u: stored %s in cache (%.8s...)", j->job_id, name, hash);
+    if (cache_evict(hash, hash_in_use) > 0)
+        send_cache_report(fd);                 /* so the scheduler forgets what is gone */
+}
+
 /* returns 0 normally, -1 if the connection is unusable */
 static int handle_assign(int fd, const char *p, uint32_t len)
 {
@@ -313,7 +348,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
     j->job_id = id;  j->cores = ntohl(a.cores);  j->ram_mb = ntohl(a.ram_mb);
     j->time_s = ntohl(a.time_s);  j->gpu = ntohl(a.gpu);
     a.path[MAX_PATH_LEN - 1] = '\0';
-
+    a.hash[HASH_LEN - 1] = '\0';
     uint32_t mode = ntohl(a.transfer_mode), fsize = ntohl(a.file_size);
     char dir[64];
     snprintf(dir, sizeof dir, "/tmp/osn_job_%u", id);
@@ -331,7 +366,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         if (r < 0) { cleanup_dir(id); return -1; }
         if (r > 0 && !why) why = "Could not store checkpoint";
     }
-    if (mode == 1) {
+    if (mode == 1 || mode == 2) {
         const char *slash = strrchr(a.path, '/');
         const char *base = slash ? slash + 1 : a.path;
         if (*base == '\0' || !strcmp(base, ".") || !strcmp(base, "..")) {
@@ -340,12 +375,29 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         }
         char file[sizeof dir + MAX_PATH_LEN + 2];
         snprintf(file, sizeof file, "%s/%s", dir, base);
-        int r = recv_binary(fd, id, file, fsize);
-        if (r < 0) { cleanup_dir(id); return -1; }
-        if (r > 0 && !why) why = "Could not store binary";
-        snprintf(a.path, sizeof a.path, "%s", base);
-    } else if (mode == 2 && !why) {
-        why = "Cached binaries not supported yet";    /* TODO: cache (Section 13) */
+        if (mode == 1) {
+            int r = recv_binary(fd, id, file, fsize);
+            if (r < 0) { cleanup_dir(id); return -1; }
+            if (r > 0 && !why) why = "Could not store binary";
+            if (!why) cache_keep(fd, j, file, base, a.hash);
+        } else if (!why) {                             /* mode 2: "you already have it" */
+            if (!cache_hash_ok(a.hash) || cache_fetch(a.hash, file) < 0) {
+                /* the file is gone: CACHE_MISS first, then hand the job back as
+                 * QUEUED so it is resent in full without using an attempt */
+                msg_cache_miss_t m;
+                memset(&m, 0, sizeof m);
+                m.job_id = htonl(id);
+                snprintf(m.hash, sizeof m.hash, "%s", a.hash);
+                send_msg(fd, MSG_W_CACHE_MISS, &m, sizeof m);
+                wlog("Job %u: cached %s (%.8s...) is missing, asking for the full file", id, base, a.hash);
+                report_done(fd, id, JOB_QUEUED, "Cached binary missing");
+                cleanup_dir(id);
+                return 0;
+            }
+            snprintf(j->hash, sizeof j->hash, "%s", a.hash);
+            wlog("Job %u: running cached %s (%.8s...), nothing transferred", id, base, a.hash);
+        }
+        memmove(a.path, base, strlen(base) + 1);       /* base points into a.path */
     }
 
     if (why) { report_done(fd, id, JOB_FAILED, why); cleanup_dir(id); return 0; }
@@ -355,7 +407,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         wlog("Job %u ASSIGNED, resuming from checkpoint #%u, forking...", id, j->ckpt_seq);
     else
         wlog("Job %u ASSIGNED, forking...", id);
-    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
+    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode != 0);
     if (pid < 0) { report_done(fd, id, JOB_FAILED, "fork failed"); cleanup_dir(id); return 0; }
     j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;
@@ -481,6 +533,7 @@ static void start_drain(int fd)
 int session_run(int fd)
 {
     wlog("Heartbeat active. Waiting for jobs...");
+    send_cache_report(fd);                     /* what survived a restart */
     draining = 0;
     /* getloadavg() is machine-wide, so divide by the machine's real cores,
      * not the (possibly smaller) number this worker advertises */
