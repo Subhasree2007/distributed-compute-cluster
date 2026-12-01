@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "checkpoint.h"
 #include "conn.h"
 #include "events.h"
 #include "handlers.h"
@@ -95,6 +96,24 @@ static int on_progress(conn_t *c, const void *buf, uint32_t len)
     return 0;
 }
 
+/* msg_checkpoint_t, then len bytes: a running job's newest checkpoint (14) */
+static int on_checkpoint(conn_t *c, const void *buf, uint32_t len)
+{
+    worker_t *w = worker_of(c);
+    if (!w || len < sizeof(msg_checkpoint_t)) return -1;
+    msg_checkpoint_t h;
+    memcpy(&h, buf, sizeof h);
+    uint32_t id = ntohl(h.job_id), n = ntohl(h.len);
+    if (n > MAX_CKPT_LEN || len != sizeof h + n) return -1;
+
+    job_t *j = jobs_find(id);
+    if (!j || j->worker_id != w->id || j->state != JOB_RUNNING) return 0;   /* stale */
+    ckpt_store(j, ntohl(h.seq), (const char *)buf + sizeof h, n);
+    log_line("SCHEDULER", "Job %u checkpoint #%u saved (%u bytes, Worker %d)",
+             id, j->ckpt_seq, n, w->id);
+    return 0;
+}
+
 static int on_draining(conn_t *c)
 {
     worker_t *w = worker_of(c);
@@ -184,6 +203,7 @@ int handlers_worker_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
     case MSG_W_PROGRESS:  return on_progress(c, buf, len);
     case MSG_W_JOB_DONE:  return on_job_done(c, buf, len);
     case MSG_W_DRAINING:  return on_draining(c);
+    case MSG_W_CHECKPOINT: return on_checkpoint(c, buf, len);
     default:
         log_line("SCHEDULER", "Worker message type %u not handled yet", type);
         return 0;

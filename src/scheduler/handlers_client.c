@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "events.h"
 #include "handlers.h"
 #include "jobs.h"
@@ -134,7 +135,11 @@ static int on_status(conn_t *c, const void *buf, uint32_t len)
         snprintf(s.user, sizeof s.user, "%s", j->user);
         snprintf(s.path, sizeof s.path, "%s", j->path);
         snprintf(s.diagnosis, sizeof s.diagnosis, "%s", j->diagnosis);
-        /* ckpt_seq, ckpt_size, ckpt_age_s stay 0 until checkpoints (Section 14) */
+        if (j->ckpt) {
+            s.ckpt_seq   = htonl(j->ckpt_seq);
+            s.ckpt_size  = htonl(j->ckpt_len);
+            s.ckpt_age_s = htonl((uint32_t)(time(NULL) - j->ckpt_at));
+        }
     }
     return send_msg(c->fd, MSG_S_STATUS, &s, sizeof s) < 0 ? -1 : 0;
 }
