@@ -300,11 +300,16 @@ static void send_cache_report(int fd)
     send_msg(fd, MSG_W_CACHE_REPORT, buf, (uint32_t)(sizeof r + (size_t)n * HASH_LEN));
     wlog("Cache report sent: %d program(s)", n);
 }
-
-/* Mode 1: keep a copy of the program that just arrived. */
+/* Is a running job using this cached program? Those are never evicted. */
+static int hash_in_use(const char *hash)
+{
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i].active && strcmp(jobs[i].hash, hash) == 0) return 1;
+    return 0;
+}
+/* Mode 1: keep a copy of the program that just arrived, then make room. */
 static void cache_keep(int fd, job_t *j, const char *file, const char *name, const char *hash)
 {
-    (void)fd;                                  /* used from Commit 3 on */
     if (!cache_hash_ok(hash)) return;          /* no hash: the scheduler is not caching it */
     if (cache_store(file, name, hash) < 0) {
         wlog("Job %u: could not store %s in the cache", j->job_id, name);
@@ -312,6 +317,8 @@ static void cache_keep(int fd, job_t *j, const char *file, const char *name, con
     }
     snprintf(j->hash, sizeof j->hash, "%s", hash);
     wlog("Job %u: stored %s in cache (%.8s...)", j->job_id, name, hash);
+    if (cache_evict(hash, hash_in_use) > 0)
+        send_cache_report(fd);                 /* so the scheduler forgets what is gone */
 }
 
 /* returns 0 normally, -1 if the connection is unusable */

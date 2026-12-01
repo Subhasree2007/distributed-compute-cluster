@@ -130,6 +130,51 @@ int cache_fetch(const char *hash, const char *dst)
     utimensat(AT_FDCWD, src, NULL, 0);         /* mtime = now: "used when a job starts from it" */
     return 0;
 }
+static int older(struct timespec a, struct timespec b)
+{
+    return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
+
+/* Delete least recently used programs until the folder fits the limit again.
+ * Never deletes `keep` (the program just stored) or one a running job uses.
+ * Returns how many programs were deleted. */
+int cache_evict(const char *keep, int (*in_use)(const char *hash))
+{
+    int evicted = 0;
+    for (;;) {
+        DIR *d = opendir(cache_dir);
+        if (!d) return evicted;
+        long long total = 0;
+        char victim[CPATH] = "";
+        struct timespec oldest = {0, 0};
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            const char *h = hash_of(e->d_name);
+            if (!h) continue;
+            char path[CPATH];
+            struct stat st;
+            snprintf(path, sizeof path, "%s/%s", cache_dir, e->d_name);
+            if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) continue;
+            total += st.st_size;
+            if ((keep && strcmp(h, keep) == 0) || in_use(h)) continue;   /* protected */
+            if (!victim[0] || older(MTIME(st), oldest)) {
+                snprintf(victim, sizeof victim, "%s", path);
+                oldest = MTIME(st);
+            }
+        }
+        closedir(d);
+
+        if (total <= cache_limit) return evicted;
+        if (!victim[0]) {
+            wlog("Cache is over its limit, but every program in it is in use");
+            return evicted;
+        }
+        if (unlink(victim) < 0) return evicted;
+        wlog("Cache over limit (%.2f MB > %lld MB): evicted %s",
+             total / (1024.0 * 1024.0), cache_limit / (1024 * 1024), strrchr(victim, '/') + 1);
+        evicted++;
+    }
+}
 /* Hashes of every cached program, at most `max`. Returns the count. */
 int cache_list(char (*hashes)[HASH_LEN], int max)
 {

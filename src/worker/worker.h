@@ -41,6 +41,7 @@ int  cache_hash_ok(const char *hash);
 int  cache_store(const char *src, const char *name, const char *hash);
 int  cache_fetch(const char *hash, const char *dst);
 int  cache_list(char (*hashes)[HASH_LEN], int max);
+int  cache_evict(const char *keep, int (*in_use)(const char *hash));
 /* args.c / capacity.c */
 int  parse_args(int argc, char **argv, worker_cfg_t *c);
 int  clamp_capacity(int *cores, long *ram_mb);
