@@ -3,6 +3,7 @@
 #include "commands.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,6 +109,32 @@ static const char *worker_state_str(uint32_t s)
     return s < sizeof n / sizeof n[0] ? n[s] : "UNKNOWN";
 }
 
+/* Resolve paths containing '/' via realpath() so the scheduler finds them
+ * regardless of working directory; pass bare names (e.g. "ls") unchanged. */
+static int resolve_submit_path(const char *raw, char *out, size_t out_sz)
+{
+    if (strchr(raw, '/') == NULL) {
+        if (strlen(raw) >= out_sz) {
+            printf("[Client] Path is too long (max %zu characters).\n", out_sz - 1);
+            return -1;
+        }
+        snprintf(out, out_sz, "%s", raw);
+        return 0;
+    }
+
+    char resolved[PATH_MAX];
+    if (realpath(raw, resolved) == NULL) {
+        printf("[Client] Cannot resolve '%s': %s.\n", raw, strerror(errno));
+        return -1;
+    }
+    if (strlen(resolved) >= out_sz) {
+        printf("[Client] Resolved path is too long (max %zu characters).\n", out_sz - 1);
+        return -1;
+    }
+    snprintf(out, out_sz, "%s", resolved);
+    return 0;
+}
+
 /* ---------- submit ---------- */
 
 struct flag {
@@ -125,8 +152,8 @@ static cmd_result_t cmd_submit(session_t *s, int argc, char **argv)
         puts(SUBMIT_USAGE);
         return CMD_DONE;
     }
-    if (strlen(argv[1]) >= MAX_PATH_LEN) {
-        printf("[Client] Path is too long (max %d characters).\n", MAX_PATH_LEN - 1);
+    char bin_path[MAX_PATH_LEN];
+    if (resolve_submit_path(argv[1], bin_path, sizeof bin_path) < 0){
         return CMD_DONE;
     }
 
@@ -192,7 +219,7 @@ static cmd_result_t cmd_submit(session_t *s, int argc, char **argv)
     /* All integers go on the wire in network byte order. */
     msg_submit_t m;
     memset(&m, 0, sizeof m);
-    snprintf(m.path, sizeof m.path, "%s", argv[1]);
+    snprintf(m.path, sizeof m.path, "%s", bin_path);
     m.cores       = htonl(flags[0].value);
     m.ram_mb      = htonl(flags[1].value);
     m.time_s      = htonl(flags[2].value);
