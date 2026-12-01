@@ -163,8 +163,21 @@ static int on_job_done(conn_t *c, const void *buf, uint32_t len)
     return 0;
 }
 
+/* Any message from a worker proves it is alive. A worker busy sending a large burst of
+ * output may delay its heartbeat, and it must not be declared dead while data is arriving. */
+static void note_alive(worker_t *w, uint32_t type)
+{
+    w->last_hb = time(NULL);
+    w->last_hb_ms = mono_ms();
+    w->missed_hb = 0;
+    if (w->state == W_SUSPECTED)
+        workers_set_state(w, W_ALIVE, type == MSG_W_HEARTBEAT ? "(heartbeat arrived)" : "(traffic arrived)");
+}
+
 int handlers_worker_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
 {
+    worker_t *w = worker_of(c);
+    if (w && w->state != W_DEAD) note_alive(w, type);
     switch (type) {
     case MSG_W_REGISTER:  return on_register(c, buf, len);
     case MSG_W_HEARTBEAT: return on_heartbeat(c, buf, len);

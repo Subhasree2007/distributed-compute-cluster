@@ -12,6 +12,17 @@ for _ in range(10):
 check(nodes(c)[0]["state"] == W_ALIVE, "heartbeats every ~1 s keep the worker ALIVE for 10 s")
 s.stop()
 
+# ---- a worker busy sending output stays ALIVE even if its heartbeats are late ----
+s = Sched(18125, "PRIORITY", "ft1b")
+w, _ = worker(18125, 4, 2048); c = client(18125, "lordz")
+submit(c, "./noisy", 1, 100, 60, 2); assign(w); event(c)
+t0 = time.time()
+while time.time() - t0 < 9:                            # output only, no heartbeats at all
+    progress(w, 1, b"x" * 1000); time.sleep(0.3)
+check(nodes(c)[0]["state"] == W_ALIVE, "a worker that keeps sending output stays ALIVE for 9 s without heartbeats")
+check(event(c, 6) == (0, "WARNING: Worker 1001 SUSPECTED (missed heartbeat)."), "once it goes quiet the timeout still applies")
+s.stop()
+
 # ---- a frozen worker: SUSPECTED, then DEAD, job rescued ----
 s = Sched(18122, "PRIORITY", "ft2")
 w1, _ = worker(18122, 4, 2048); c = client(18122, "lordz")
