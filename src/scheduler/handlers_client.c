@@ -1,12 +1,36 @@
 /* Handlers for messages sent by clients (owner: M1) */
 #include <arpa/inet.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include "events.h"
 #include "handlers.h"
 #include "jobs.h"
 #include "log.h"
 #include "net.h"
 #include "protocol.h"
+#include "sched.h"
+#include "workers.h"
+
+static void send_reply(const conn_t *c, int ok, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void send_reply(const conn_t *c, int ok, const char *fmt, ...)
+{
+    msg_reply_t r;
+    memset(&r, 0, sizeof r);
+    r.ok = (int32_t)htonl((uint32_t)ok);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(r.text, sizeof r.text, fmt, ap);
+    va_end(ap);
+    send_msg(c->fd, MSG_S_REPLY, &r, sizeof r);
+}
+
+static void send_ack(const conn_t *c, int32_t job_id, int32_t status)
+{
+    msg_submit_ack_t a = { (int32_t)htonl((uint32_t)job_id), (int32_t)htonl((uint32_t)status) };
+    send_msg(c->fd, MSG_S_SUBMIT_ACK, &a, sizeof a);
+}
 
 static int on_login(conn_t *c, const void *buf, uint32_t len)
 {
@@ -20,12 +44,6 @@ static int on_login(conn_t *c, const void *buf, uint32_t len)
     return 0;
 }
 
-static void send_ack(const conn_t *c, int32_t job_id, int32_t status)
-{
-    msg_submit_ack_t a = { (int32_t)htonl((uint32_t)job_id), (int32_t)htonl((uint32_t)status) };
-    send_msg(c->fd, MSG_S_SUBMIT_ACK, &a, sizeof a);
-}
-
 static int on_submit(conn_t *c, const void *buf, uint32_t len)
 {
     if (len != sizeof(msg_submit_t)) return -1;
@@ -36,9 +54,16 @@ static int on_submit(conn_t *c, const void *buf, uint32_t len)
     s.path[MAX_PATH_LEN - 1] = '\0';
     uint32_t cores = ntohl(s.cores), ram = ntohl(s.ram_mb), time_s = ntohl(s.time_s);
     uint32_t prio = ntohl(s.prio), gpu = ntohl(s.gpu);
+    uint32_t ndeps = ntohl(s.ndeps), every = ntohl(s.every_s);
 
-    if (s.path[0] == '\0' || cores == 0 || ram == 0 || time_s == 0 || prio < 1 || prio > 3) {
+    if (s.path[0] == '\0' || cores == 0 || ram == 0 || time_s == 0 || prio < 1 || prio > 3 ||
+        ndeps > MAX_SUBMIT_DEPS) {
         log_line("SCHEDULER", "Rejected invalid submit from %s", c->user);
+        send_ack(c, -1, SUBMIT_INVALID);
+        return 0;
+    }
+    if (ndeps > 0 || every > 0) {             /* Sections 8 and 12 */
+        log_line("SCHEDULER", "Rejected submit from %s: dependencies and -every not supported yet", c->user);
         send_ack(c, -1, SUBMIT_INVALID);
         return 0;
     }
@@ -53,16 +78,151 @@ static int on_submit(conn_t *c, const void *buf, uint32_t len)
         send_ack(c, -1, SUBMIT_INTERNAL);
         return 0;
     }
+    j->preemptible = ntohl(s.preemptible) ? 1 : 0;
+    j->group_id = ntohl(s.group_id);
     log_line("SCHEDULER", "Job %u SUBMITTED by %s", j->id, c->user);
     send_ack(c, (int32_t)j->id, SUBMIT_OK);
+    sched_kick();
+    return 0;
+}
+
+static int on_nodes(conn_t *c)
+{
+    static uint8_t out[sizeof(msg_nodes_t) + MAX_WORKERS * sizeof(msg_node_t)]
+        __attribute__((aligned(8)));
+    msg_node_t *nodes = (msg_node_t *)(out + sizeof(msg_nodes_t));
+    uint32_t n = 0;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        worker_t *w = workers_slot(i);
+        if (!w) continue;
+        msg_node_t *e = &nodes[n++];
+        e->worker_id   = htonl((uint32_t)w->id);
+        e->state       = htonl((uint32_t)w->state);
+        e->total_cores = htonl(w->total_cores);  e->free_cores = htonl(w->free_cores);
+        e->total_ram   = htonl(w->total_ram);    e->free_ram   = htonl(w->free_ram);
+        e->total_gpu   = htonl(w->total_gpu);    e->free_gpu   = htonl(w->free_gpu);
+        e->running_jobs = htonl((uint32_t)w->running_jobs);
+    }
+    msg_nodes_t h = { htonl(n) };
+    memcpy(out, &h, sizeof h);
+    return send_msg(c->fd, MSG_S_NODES, out, (uint32_t)(sizeof h + n * sizeof(msg_node_t))) < 0 ? -1 : 0;
+}
+
+static int on_status(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_job_ref_t)) return -1;
+    msg_job_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    job_t *j = jobs_find(ntohl(r.job_id));
+
+    msg_status_t s;
+    memset(&s, 0, sizeof s);
+    if (j) {
+        s.found = htonl(1);
+        s.job_id = htonl(j->id);
+        s.state = htonl((uint32_t)j->state);
+        s.worker_id = htonl((uint32_t)(j->worker_id > 0 ? j->worker_id : 0));
+        s.attempts = htonl((uint32_t)j->attempts);
+        s.prio = htonl(j->prio);
+        s.cores = htonl(j->cores); s.ram_mb = htonl(j->ram_mb);
+        s.gpu = htonl(j->gpu);     s.time_s = htonl(j->time_s);
+        s.cur_ram_mb = htonl(j->cur_ram_mb);
+        s.page_faults = htonl(j->page_faults);
+        s.cpu_time_ms = htonl(j->cpu_time_ms);
+        s.peak_ram_mb = htonl(j->peak_ram_mb);
+        s.exit_code = (int32_t)htonl((uint32_t)j->exit_code);
+        snprintf(s.user, sizeof s.user, "%s", j->user);
+        snprintf(s.path, sizeof s.path, "%s", j->path);
+        snprintf(s.diagnosis, sizeof s.diagnosis, "%s", j->diagnosis);
+        /* ckpt_seq, ckpt_size, ckpt_age_s stay 0 until checkpoints (Section 14) */
+    }
+    return send_msg(c->fd, MSG_S_STATUS, &s, sizeof s) < 0 ? -1 : 0;
+}
+
+static int on_cancel(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_job_ref_t) || c->kind != CONN_CLIENT) return -1;
+    msg_job_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    uint32_t id = ntohl(r.job_id);
+    job_t *j = jobs_find(id);
+    if (!j) { send_reply(c, 0, "No such job: %u", id); return 0; }
+
+    if (j->state == JOB_QUEUED || j->state == JOB_WAITING) {
+        const char *old = job_state_name(j->state);
+        char why[64];
+        snprintf(why, sizeof why, "(requested by %s)", c->user);
+        job_set_state(j, JOB_CANCELLED, why);
+        events_to_owner(j, "Job %u %s -> CANCELLED (requested by %s).", id, old, c->user);
+        events_log_end(j);
+        send_reply(c, 1, "Job %u cancelled.", id);
+    } else if (j->state == JOB_RUNNING) {
+        if (j->cancel_by[0]) {
+            send_reply(c, 1, "Cancel already requested for Job %u.", id);
+            return 0;
+        }
+        snprintf(j->cancel_by, sizeof j->cancel_by, "%s", c->user);
+        worker_t *w = workers_by_id(j->worker_id);
+        msg_cancel_job_t m = { htonl(id) };
+        if (w && w->fd >= 0 && send_msg(w->fd, MSG_S_CANCEL_JOB, &m, sizeof m) == 0) {
+            log_line("SCHEDULER", "Job %u kill sent to Worker %d, requested by %s", id, w->id, c->user);
+            send_reply(c, 1, "Cancel sent for Job %u (Worker %d).", id, w->id);
+        } else {
+            log_line("SCHEDULER", "Job %u cancel requested by %s, worker unreachable", id, c->user);
+            send_reply(c, 1, "Cancel requested for Job %u; its worker is unreachable.", id);
+        }
+    } else {
+        send_reply(c, 0, "Job %u is already %s.", id, job_state_name(j->state));
+    }
+    sched_kick();
+    return 0;
+}
+
+static int on_logs(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_logs_req_t) || c->kind != CONN_CLIENT) return -1;
+    msg_logs_req_t r;
+    memcpy(&r, buf, sizeof r);
+    uint32_t id = ntohl(r.job_id);
+    int follow = ntohl(r.follow) != 0;
+    job_t *j = jobs_find(id);
+    if (!j) { send_reply(c, 0, "No such job: %u", id); return 0; }
+
+    static char tail[JOB_OUTPUT_CAP];
+    uint32_t n = jobs_output_copy(j, tail, sizeof tail);
+    int finished = job_is_done(j->state);
+    int end = !follow || finished;
+
+    if (follow) log_line("SCHEDULER", "Client '%s' following Job %u logs", c->user, id);
+    conn_send_log(c, id, tail, n, end ? LOG_END : 0);
+    c->follow_job = end ? 0 : id;
+    return 0;
+}
+
+static int on_logs_stop(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_job_ref_t)) return -1;
+    msg_job_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    if (c->follow_job == ntohl(r.job_id)) c->follow_job = 0;
     return 0;
 }
 
 int handlers_client_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
 {
     switch (type) {
-    case MSG_C_LOGIN:  return on_login(c, buf, len);
-    case MSG_C_SUBMIT: return on_submit(c, buf, len);
+    case MSG_C_LOGIN:     return on_login(c, buf, len);
+    case MSG_C_SUBMIT:    return on_submit(c, buf, len);
+    case MSG_C_NODES:     return on_nodes(c);
+    case MSG_C_STATUS:    return on_status(c, buf, len);
+    case MSG_C_CANCEL:    return on_cancel(c, buf, len);
+    case MSG_C_LOGS:      return on_logs(c, buf, len);
+    case MSG_C_LOGS_STOP: return on_logs_stop(c, buf, len);
+    case MSG_C_MIGRATE:
+    case MSG_C_CRONS:
+    case MSG_C_CANCEL_CRON:
+        send_reply(c, 0, "Not supported yet.");     /* Sections 12 and 14 */
+        return 0;
     default:
         log_line("SCHEDULER", "Client message type %u not handled yet", type);
         return 0;

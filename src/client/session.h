@@ -26,4 +26,5 @@ int session_connect(session_t *s);
  * MSG_C_LOGIN as the first message on s->fd and print "Logged in as <name>.".
  * Returns 0 or -1. */
 int session_login(session_t *s);
+int session_reconnect(session_t *s);
 #endif
