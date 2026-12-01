@@ -5,8 +5,9 @@
 #include <time.h>
 #include "protocol.h"
 
-#define MAX_JOBS 16384          /* jobs are never freed; ids are table index + 1 */
-#define MAX_DEPS 32
+#define MAX_JOBS        16384    /* jobs are never freed; ids are table index + 1 */
+#define MAX_DEPS        32
+#define JOB_OUTPUT_CAP  65536    /* output kept in memory per job (6) */
 
 typedef struct {
     uint32_t id;
@@ -27,6 +28,10 @@ typedef struct {
     int32_t  exit_code;
     uint32_t peak_ram_mb, cpu_time_ms;
     char     diagnosis[MAX_DIAG_LEN];
+    uint32_t cur_ram_mb, page_faults;       /* live telemetry (5D) */
+    char     cancel_by[MAX_USERNAME];       /* who asked for the cancel, "" if nobody */
+    char    *out;                           /* last JOB_OUTPUT_CAP bytes of output, a ring */
+    uint64_t out_total;                     /* bytes of output ever received */
 } job_t;
 
 /* Creates a QUEUED job. Returns NULL if the job table is full. */
@@ -38,5 +43,13 @@ int         jobs_queued_count(void);     /* jobs currently in state QUEUED */
 
 /* Changes state, keeps the queued counter right and logs the transition. */
 void        job_set_state(job_t *j, job_state_t s, const char *why);
+/* Same without the log line, for transitions the caller logs itself. */
+void        job_set_state_quiet(job_t *j, job_state_t s);
+int         job_is_done(job_state_t s);  /* COMPLETED, FAILED, CANCELLED, FAILED_PERMANENT */
 const char *job_state_name(job_state_t s);
+
+/* Per-job output buffer. */
+void        jobs_output_append(job_t *j, const char *data, uint32_t len);
+/* Copies up to cap bytes of the most recent output, oldest first. Returns the count. */
+uint32_t    jobs_output_copy(const job_t *j, char *dst, uint32_t cap);
 #endif
