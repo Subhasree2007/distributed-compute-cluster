@@ -478,11 +478,14 @@ static void start_drain(int fd)
 }
 
 /* Returns 1 if drained and the worker should exit, 0 if the connection was lost. */
-int session_run(int fd, int cores)
+int session_run(int fd)
 {
     wlog("Heartbeat active. Waiting for jobs...");
     draining = 0;
-    g_cores = cores;
+    /* getloadavg() is machine-wide, so divide by the machine's real cores,
+     * not the (possibly smaller) number this worker advertises */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    g_cores = ncpu > 0 ? (int)ncpu : 1;
     drain_init();
     struct pollfd p[2] = { { fd, POLLIN, 0 }, { STDIN_FILENO, POLLIN, 0 } };
     time_t last_hb = 0;
@@ -515,7 +518,7 @@ int session_run(int fd, int cores)
 
         tick(fd);
         if (time(NULL) - last_hb >= HEARTBEAT_SEC) {
-            send_heartbeat(fd, cores);
+            send_heartbeat(fd, g_cores);
             last_hb = time(NULL);
         }
         if (draining && count_active() == 0) {

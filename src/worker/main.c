@@ -88,7 +88,7 @@ int main(int argc, char **argv)
         }
         int fd = connect_and_register(&cfg, cfg.cores, cfg.ram_mb);
         if (fd >= 0) {
-            int drained = session_run(fd, cfg.cores);   /* 1 = drained, exit */
+            int drained = session_run(fd);              /* 1 = drained, exit */   /* 1 = drained, exit */
             close(fd);
             if (drained) return 0;
             wlog("Lost connection to scheduler.");
