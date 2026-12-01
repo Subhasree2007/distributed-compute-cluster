@@ -1,5 +1,6 @@
 #ifndef WORKER_H
 #define WORKER_H
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <time.h>
 #include "../../common/protocol.h"
@@ -18,6 +19,8 @@ typedef struct {
     time_t        ckpt_mtime;
     off_t         ckpt_size;
     uint32_t      ckpt_seq;       /* number of the last checkpoint sent */
+    uint32_t      cur_ram_mb;     /* latest sample, sent in heartbeats */
+    uint32_t      page_faults;
     uint32_t      peak_ram_mb;
     uint32_t      cpu_ms;
     kill_reason_t killed_reason;
@@ -35,11 +38,11 @@ void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int  parse_args(int argc, char **argv, worker_cfg_t *c);
 int  clamp_capacity(int *cores, long *ram_mb);
 /* session.c: returns 1 if the worker drained and should exit, 0 if the connection was lost */
-int  session_run(int fd, int cores);
+int  session_run(int fd);
 /* runner.c: from_file = 1 runs ./<basename of path> from the job dir, 0 runs path by name */
 pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_s,
               int from_file);
-int reap_job(const job_t *job, int *wstatus);
+int reap_job(const job_t *job, int *wstatus, struct rusage *ru);
 /* diagnose.c */
 job_state_t diagnose(int wstatus, kill_reason_t r, uint32_t time_s, char *out, size_t n);
 /* telemetry.c */
