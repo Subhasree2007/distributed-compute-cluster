@@ -34,6 +34,12 @@ typedef struct {
 
 /* main.c */
 void wlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* cache.c: executable cache (Section 13) */
+void cache_init(void);
+int  cache_hash_ok(const char *hash);
+int  cache_store(const char *src, const char *name, const char *hash);
+int  cache_list(char (*hashes)[HASH_LEN], int max);
 /* args.c / capacity.c */
 int  parse_args(int argc, char **argv, worker_cfg_t *c);
 int  clamp_capacity(int *cores, long *ram_mb);

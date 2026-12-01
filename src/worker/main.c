@@ -75,7 +75,7 @@ int main(int argc, char **argv)
     if (geteuid() != 0)
         fprintf(stderr, "[WORKER] WARNING: not running as root; jobs will run "
                         "without privilege-dropping.\n");
-
+    cache_init();
     if (clamp_capacity(&cfg.cores, &cfg.ram_mb) < 0) {
         fprintf(stderr, "[WORKER] ERROR: could not determine machine capacity.\n");
         return 1;
