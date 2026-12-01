@@ -5,7 +5,7 @@
 #include <time.h>
 #include "../../common/protocol.h"
 
-typedef enum { KR_NONE, KR_TIMEOUT, KR_CANCEL, KR_PREEMPT, KR_MIGRATE } kill_reason_t;
+typedef enum { KR_NONE, KR_TIMEOUT, KR_CANCEL, KR_PREEMPT, KR_MIGRATE, KR_MEMORY } kill_reason_t;
 
 typedef struct {
     int           active;
@@ -52,7 +52,8 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
               int from_file);
 int reap_job(const job_t *job, int *wstatus, struct rusage *ru);
 /* diagnose.c */
-job_state_t diagnose(int wstatus, kill_reason_t r, uint32_t time_s, char *out, size_t n);
+job_state_t diagnose(int wstatus, kill_reason_t r, uint32_t time_s, uint32_t ram_mb,
+                      char *out, size_t n);
 /* telemetry.c */
 int read_job_telemetry(pid_t pid, job_telemetry_t *t);
 /* output.c */
