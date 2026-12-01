@@ -13,6 +13,7 @@ typedef struct {
     uint32_t      cores, ram_mb, time_s, gpu;
     long long     start_ms;       /* CLOCK_MONOTONIC, milliseconds */
     off_t         out_off;
+    long long     kill_at_ms;     /* migrate: SIGKILL deadline (monotonic ms), 0 = none */
     ino_t         ckpt_ino;       /* last checkpoint seen: inode, mtime and size */
     time_t        ckpt_mtime;
     off_t         ckpt_size;

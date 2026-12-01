@@ -19,6 +19,7 @@
 #define TICK_MS     500
 #define CHUNK       4096
 #define MAX_BINARY  (512u * 1024 * 1024)
+#define MIGRATE_GRACE_MS 2000         /* SIGTERM, then SIGKILL this much later */
 
 static job_t jobs[MAX_JOBS];
 static char  rbuf[MAX_MSG_LEN];            /* incoming message buffer */
@@ -348,8 +349,24 @@ static void handle_stop(const char *p, uint32_t len, kill_reason_t why)
     /* first reason wins, except that a pending migration can still be overridden */
     if (j->killed_reason != KR_NONE && j->killed_reason != KR_MIGRATE) return;
     j->killed_reason = why;
+    j->kill_at_ms = 0;                         /* SIGKILL now replaces a migration's grace period */
     wlog("Job %u: %s, killing", j->job_id, why == KR_PREEMPT ? "preempted" : "cancel requested");
     kill_job(j, SIGKILL);                      /* reaped by tick() */
+}
+
+/* MIGRATE: SIGTERM now so the job can write one last checkpoint; tick() sends
+ * SIGKILL after MIGRATE_GRACE_MS if it is still running. Reported as QUEUED. */
+static void handle_migrate(const char *p, uint32_t len)
+{
+    if (len != sizeof(msg_cancel_job_t)) return;
+    msg_cancel_job_t c;
+    memcpy(&c, p, sizeof c);
+    job_t *j = find_job(ntohl(c.job_id));
+    if (!j || j->killed_reason != KR_NONE) return;
+    j->killed_reason = KR_MIGRATE;
+    j->kill_at_ms = now_ms() + MIGRATE_GRACE_MS;
+    wlog("Job %u: migration requested, sending SIGTERM", j->job_id);
+    kill_job(j, SIGTERM);
 }
 
 static void send_heartbeat(int fd, int cores)
@@ -395,7 +412,12 @@ static void tick(int fd)
         if (!j->active) continue;
 
         send_output(fd, j);
-        check_checkpoint(fd, j);        
+        check_checkpoint(fd, j);
+        if (j->kill_at_ms && now_ms() >= j->kill_at_ms) {
+            wlog("Job %u still running after SIGTERM, sending SIGKILL", j->job_id);
+            kill_job(j, SIGKILL);
+            j->kill_at_ms = 0;
+        }
         if (j->killed_reason == KR_NONE &&
             now_ms() - j->start_ms >= (long long)j->time_s * 1000) {
             j->killed_reason = KR_TIMEOUT;
@@ -459,7 +481,7 @@ int session_run(int fd, int cores)
             case MSG_S_PREEMPT_JOB: handle_stop(rbuf, len, KR_PREEMPT); break;
             case MSG_S_CHECKPOINT:                 /* data for an assignment we rejected */
             case MSG_S_BINARY_DATA: break;
-            /* TODO: MIGRATE (Week 5) */
+            case MSG_S_MIGRATE_JOB: handle_migrate(rbuf, len); break;
             default: wlog("Ignoring message type %u", type);
             }
         }
