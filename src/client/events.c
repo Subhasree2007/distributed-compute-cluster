@@ -26,7 +26,7 @@ void ui_async_begin(void)
     if (!prompt_shown)
         return;
     if (isatty(STDOUT_FILENO))
-        printf("\r\033[K");          
+        printf("\r\033[K");          /* back to column 0, erase the prompt line */
     else
         putchar('\n');
     prompt_shown = 0;

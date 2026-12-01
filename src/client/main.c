@@ -19,13 +19,14 @@ static int parse_port(const char *s)
 int main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_IGN);
+    session_install_sigint();
 
     session_t s;
     memset(&s, 0, sizeof s);
     s.fd = -1;
     s.disc_port = DEFAULT_PORT_DISC;
 
-    for (int i = 1; i < argc; i++) {
+   for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-user") == 0 && i + 1 < argc) {
             snprintf(s.user, sizeof s.user, "%s", argv[++i]);
         } else if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
@@ -55,6 +56,7 @@ int main(int argc, char **argv)
         return 1;
 
     int rc = repl_run(&s);
-    close(s.fd);
+    if (s.fd >= 0)
+        close(s.fd);
     return rc;
 }
