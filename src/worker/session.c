@@ -359,7 +359,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         if (r < 0) { cleanup_dir(id); return -1; }
         if (r > 0 && !why) why = "Could not store checkpoint";
     }
-    if (mode == 1) {
+    if (mode == 1 || mode == 2) {
         const char *slash = strrchr(a.path, '/');
         const char *base = slash ? slash + 1 : a.path;
         if (*base == '\0' || !strcmp(base, ".") || !strcmp(base, "..")) {
@@ -368,13 +368,29 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         }
         char file[sizeof dir + MAX_PATH_LEN + 2];
         snprintf(file, sizeof file, "%s/%s", dir, base);
-        int r = recv_binary(fd, id, file, fsize);
-        if (r < 0) { cleanup_dir(id); return -1; }
-        if (r > 0 && !why) why = "Could not store binary";
-        if (!why) cache_keep(fd, j, file, base, a.hash);
+        if (mode == 1) {
+            int r = recv_binary(fd, id, file, fsize);
+            if (r < 0) { cleanup_dir(id); return -1; }
+            if (r > 0 && !why) why = "Could not store binary";
+            if (!why) cache_keep(fd, j, file, base, a.hash);
+        } else if (!why) {                             /* mode 2: "you already have it" */
+            if (!cache_hash_ok(a.hash) || cache_fetch(a.hash, file) < 0) {
+                /* the file is gone: CACHE_MISS first, then hand the job back as
+                 * QUEUED so it is resent in full without using an attempt */
+                msg_cache_miss_t m;
+                memset(&m, 0, sizeof m);
+                m.job_id = htonl(id);
+                snprintf(m.hash, sizeof m.hash, "%s", a.hash);
+                send_msg(fd, MSG_W_CACHE_MISS, &m, sizeof m);
+                wlog("Job %u: cached %s (%.8s...) is missing, asking for the full file", id, base, a.hash);
+                report_done(fd, id, JOB_QUEUED, "Cached binary missing");
+                cleanup_dir(id);
+                return 0;
+            }
+            snprintf(j->hash, sizeof j->hash, "%s", a.hash);
+            wlog("Job %u: running cached %s (%.8s...), nothing transferred", id, base, a.hash);
+        }
         memmove(a.path, base, strlen(base) + 1);       /* base points into a.path */
-    } else if (mode == 2 && !why) {
-        why = "Cached binaries not supported yet";    /* TODO: cache (Section 13) */
     }
 
     if (why) { report_done(fd, id, JOB_FAILED, why); cleanup_dir(id); return 0; }
@@ -384,7 +400,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
         wlog("Job %u ASSIGNED, resuming from checkpoint #%u, forking...", id, j->ckpt_seq);
     else
         wlog("Job %u ASSIGNED, forking...", id);
-    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
+    pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode != 0);
     if (pid < 0) { report_done(fd, id, JOB_FAILED, "fork failed"); cleanup_dir(id); return 0; }
     j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;

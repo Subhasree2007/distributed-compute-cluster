@@ -121,7 +121,15 @@ int cache_store(const char *src, const char *name, const char *hash)
     }
     return 0;
 }
-
+/* Copy the cached program for `hash` to `dst` (the job's directory) and mark
+ * it as just used for LRU. 0 ok, -1 not cached (or the copy failed). */
+int cache_fetch(const char *hash, const char *dst)
+{
+    char src[CPATH];
+    if (find_entry(hash, src, sizeof src) < 0 || copy_file(src, dst) < 0) return -1;
+    utimensat(AT_FDCWD, src, NULL, 0);         /* mtime = now: "used when a job starts from it" */
+    return 0;
+}
 /* Hashes of every cached program, at most `max`. Returns the count. */
 int cache_list(char (*hashes)[HASH_LEN], int max)
 {
