@@ -84,6 +84,10 @@ int main(int argc, char **argv)
     for (;;) {                                   /* reconnect loop */
         int fd = connect_and_register(&cfg, cfg.cores, cfg.ram_mb);
         if (fd >= 0) {
+            if (drain_signalled()) {                 /* Ctrl+C while not connected */
+                wlog("Ctrl+C while not connected to a scheduler: no jobs to finish, exiting.");
+                return 0;
+            }
             int drained = session_run(fd, cfg.cores);   /* 1 = drained, exit */
             close(fd);
             if (drained) return 0;

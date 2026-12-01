@@ -19,6 +19,7 @@
 #define TICK_MS     500
 #define CHUNK       4096
 #define MAX_BINARY  (512u * 1024 * 1024)
+#define MIGRATE_GRACE_MS 2000         /* SIGTERM, then SIGKILL this much later */
 
 static job_t jobs[MAX_JOBS];
 static char  rbuf[MAX_MSG_LEN];            /* incoming message buffer */
@@ -76,6 +77,69 @@ static void send_output(int fd, job_t *j)
         if (send_msg(fd, MSG_W_PROGRESS, buf, (uint32_t)(sizeof h + n)) < 0) return;
     }
 }
+/* ---------- checkpoints (Section 14) ---------- */
+
+static void ckpt_path(uint32_t id, char *buf, size_t n)
+{
+    snprintf(buf, n, "/tmp/osn_job_%u/checkpoint/state", id);
+}
+
+/* Remember the checkpoint that is there before the job starts (a restored one,
+ * or none), so the watcher only sends checkpoints the job writes itself. */
+static void ckpt_baseline(job_t *j)
+{
+    char path[96];
+    struct stat st;
+    ckpt_path(j->job_id, path, sizeof path);
+    if (stat(path, &st) == 0) {
+        j->ckpt_ino = st.st_ino;  j->ckpt_mtime = st.st_mtime;  j->ckpt_size = st.st_size;
+    }
+}
+
+/* If the job wrote a new checkpoint/state since we last looked, send it.
+ * The job replaces the file with rename(), so every new checkpoint has a new
+ * inode, even two within the same second, which mtime alone would miss. */
+static void check_checkpoint(int fd, job_t *j)
+{
+    char path[96];
+    ckpt_path(j->job_id, path, sizeof path);
+    int in = open(path, O_RDONLY);
+    if (in < 0) return;                        /* no checkpoint yet */
+    struct stat st;
+    if (fstat(in, &st) < 0 || (st.st_ino == j->ckpt_ino && st.st_mtime == j->ckpt_mtime &&
+                               st.st_size == j->ckpt_size)) {
+        close(in);
+        return;                                /* nothing new */
+    }
+    if (st.st_size > MAX_CKPT_LEN) {
+        wlog("Job %u checkpoint is %lld bytes, over the %d byte limit: not sent",
+             j->job_id, (long long)st.st_size, MAX_CKPT_LEN);
+        j->ckpt_ino = st.st_ino;  j->ckpt_mtime = st.st_mtime;  j->ckpt_size = st.st_size;
+        close(in);
+        return;
+    }
+
+    char buf[sizeof(msg_checkpoint_t) + MAX_CKPT_LEN];
+    size_t got = 0;
+    ssize_t r;
+    while (got < (size_t)st.st_size) {
+        r = read(in, buf + sizeof(msg_checkpoint_t) + got, (size_t)st.st_size - got);
+        if (r > 0) got += (size_t)r;
+        else if (r < 0 && errno == EINTR) continue;    /* interrupted: try again */
+        else break;                                    /* error or file shrank */
+    }
+    close(in);
+    if (got != (size_t)st.st_size) return;     /* read failed: try again next tick */
+
+    j->ckpt_ino = st.st_ino;  j->ckpt_mtime = st.st_mtime;  j->ckpt_size = st.st_size;
+    msg_checkpoint_t h;
+    h.job_id = htonl(j->job_id);
+    h.seq    = htonl(++j->ckpt_seq);
+    h.len    = htonl((uint32_t)got);
+    memcpy(buf, &h, sizeof h);
+    send_msg(fd, MSG_W_CHECKPOINT, buf, (uint32_t)(sizeof h + got));
+    wlog("Job %u checkpoint #%u sent (%zu bytes)", j->job_id, j->ckpt_seq, got);
+}
 
 static void finish_job(int fd, job_t *j, int st)
 {
@@ -84,7 +148,7 @@ static void finish_job(int fd, job_t *j, int st)
      * while a process group with that id still has members. */
     kill(-j->pid, SIGKILL);
     send_output(fd, j);                        /* remainder, before the report */
-
+    check_checkpoint(fd, j);                   /* e.g. the last one, written on SIGTERM */
     char diag[MAX_DIAG_LEN];
     job_state_t s = diagnose(st, j->killed_reason, j->time_s, diag, sizeof diag);
 
@@ -143,7 +207,7 @@ static void report_done(int fd, uint32_t id, job_state_t state, const char *why)
 /* Receive the MSG_S_CHECKPOINT that ASSIGN_JOB promised and store it as
  * <dir>/checkpoint/state. Returns 0 ok, 1 local write failure (stream still in
  * sync), -1 protocol error or connection lost. */
-static int recv_checkpoint(int fd, uint32_t id, const char *dir)
+static int recv_checkpoint(int fd, uint32_t id, const char *dir, uint32_t *seq)
 {
     uint32_t type, len;
     if (recv_msg(fd, &type, rbuf, sizeof rbuf, &len) < 0) return -1;
@@ -152,6 +216,7 @@ static int recv_checkpoint(int fd, uint32_t id, const char *dir)
     memcpy(&h, rbuf, sizeof h);
     uint32_t n = ntohl(h.len);
     if (ntohl(h.job_id) != id || n != len - sizeof h || n > MAX_CKPT_LEN) return -1;
+    *seq = ntohl(h.seq);                       /* new checkpoints continue from this number */
 
     char ck[96], tmp[112], st[112];
     snprintf(ck,  sizeof ck,  "%s/checkpoint", dir);
@@ -238,7 +303,7 @@ static int handle_assign(int fd, const char *p, uint32_t len)
 
     /* order fixed by the protocol: checkpoint first, then binary */
     if (ntohl(a.has_checkpoint)) {
-        int r = recv_checkpoint(fd, id, dir);
+        int r = recv_checkpoint(fd, id, dir, &j->ckpt_seq);
         if (r < 0) { cleanup_dir(id); return -1; }
         if (r > 0 && !why) why = "Could not store checkpoint";
     }
@@ -261,22 +326,47 @@ static int handle_assign(int fd, const char *p, uint32_t len)
 
     if (why) { report_done(fd, id, JOB_FAILED, why); cleanup_dir(id); return 0; }
 
-    wlog("Job %u ASSIGNED, forking...", id);
+    ckpt_baseline(j);                          /* before fork: the job may write at once */
+    if (ntohl(a.has_checkpoint))
+        wlog("Job %u ASSIGNED, resuming from checkpoint #%u, forking...", id, j->ckpt_seq);
+    else
+        wlog("Job %u ASSIGNED, forking...", id);
     pid_t pid = run_job(id, a.path, j->ram_mb, j->time_s, mode == 1);
     if (pid < 0) { report_done(fd, id, JOB_FAILED, "fork failed"); cleanup_dir(id); return 0; }
     j->pid = pid;  j->start_ms = now_ms();  j->active = 1;
     return 0;
 }
 
-static void handle_cancel(const char *p, uint32_t len)
+/* CANCEL and PREEMPT: SIGKILL the job now. tick() reaps it and finish_job()
+ * reports CANCELLED (cancel) or QUEUED (preempt, no attempt used); see diagnose(). */
+static void handle_stop(const char *p, uint32_t len, kill_reason_t why)
 {
     if (len != sizeof(msg_cancel_job_t)) return;
     msg_cancel_job_t c;
     memcpy(&c, p, sizeof c);
     job_t *j = find_job(ntohl(c.job_id));
     if (!j) return;
-    j->killed_reason = KR_CANCEL;
+    /* first reason wins, except that a pending migration can still be overridden */
+    if (j->killed_reason != KR_NONE && j->killed_reason != KR_MIGRATE) return;
+    j->killed_reason = why;
+    j->kill_at_ms = 0;                         /* SIGKILL now replaces a migration's grace period */
+    wlog("Job %u: %s, killing", j->job_id, why == KR_PREEMPT ? "preempted" : "cancel requested");
     kill_job(j, SIGKILL);                      /* reaped by tick() */
+}
+
+/* MIGRATE: SIGTERM now so the job can write one last checkpoint; tick() sends
+ * SIGKILL after MIGRATE_GRACE_MS if it is still running. Reported as QUEUED. */
+static void handle_migrate(const char *p, uint32_t len)
+{
+    if (len != sizeof(msg_cancel_job_t)) return;
+    msg_cancel_job_t c;
+    memcpy(&c, p, sizeof c);
+    job_t *j = find_job(ntohl(c.job_id));
+    if (!j || j->killed_reason != KR_NONE) return;
+    j->killed_reason = KR_MIGRATE;
+    j->kill_at_ms = now_ms() + MIGRATE_GRACE_MS;
+    wlog("Job %u: migration requested, sending SIGTERM", j->job_id);
+    kill_job(j, SIGTERM);
 }
 
 static void send_heartbeat(int fd, int cores)
@@ -322,7 +412,12 @@ static void tick(int fd)
         if (!j->active) continue;
 
         send_output(fd, j);
-
+        check_checkpoint(fd, j);
+        if (j->kill_at_ms && now_ms() >= j->kill_at_ms) {
+            wlog("Job %u still running after SIGTERM, sending SIGKILL", j->job_id);
+            kill_job(j, SIGKILL);
+            j->kill_at_ms = 0;
+        }
         if (j->killed_reason == KR_NONE &&
             now_ms() - j->start_ms >= (long long)j->time_s * 1000) {
             j->killed_reason = KR_TIMEOUT;
@@ -382,10 +477,11 @@ int session_run(int fd, int cores)
             case MSG_S_ASSIGN_JOB:
                 if (handle_assign(fd, rbuf, len) < 0) goto lost;
                 break;
-            case MSG_S_CANCEL_JOB: handle_cancel(rbuf, len); break;
+            case MSG_S_CANCEL_JOB:  handle_stop(rbuf, len, KR_CANCEL);  break;
+            case MSG_S_PREEMPT_JOB: handle_stop(rbuf, len, KR_PREEMPT); break;
             case MSG_S_CHECKPOINT:                 /* data for an assignment we rejected */
             case MSG_S_BINARY_DATA: break;
-            /* TODO: PREEMPT (Week 4), MIGRATE (Week 5) */
+            case MSG_S_MIGRATE_JOB: handle_migrate(rbuf, len); break;
             default: wlog("Ignoring message type %u", type);
             }
         }
