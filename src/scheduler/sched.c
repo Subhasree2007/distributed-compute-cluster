@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "checkpoint.h"
 #include "conn.h"
 #include "events.h"
 #include "jobs.h"
@@ -101,9 +102,10 @@ static int send_assign(const worker_t *w, const job_t *j)
     m.gpu    = htonl(j->gpu);
     m.transfer_mode  = htonl(0);
     m.file_size      = htonl(0);
-    m.has_checkpoint = htonl(0);
+    m.has_checkpoint = htonl(j->ckpt ? 1 : 0);
     snprintf(m.path, sizeof m.path, "%s", j->path);
-    return send_msg(w->fd, MSG_S_ASSIGN_JOB, &m, sizeof m);
+    if (send_msg(w->fd, MSG_S_ASSIGN_JOB, &m, sizeof m) < 0) return -1;
+    return ckpt_send(w->fd, w->id, j);           /* the checkpoint follows the ASSIGN (14) */
 }
 
 static void run_pass(void)

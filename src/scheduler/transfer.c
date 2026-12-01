@@ -1,5 +1,6 @@
 /* Binary send and per-worker cache-hash tracking (Section 13). Owner: M3 */
 #include "transfer.h"
+#include "checkpoint.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -162,11 +163,13 @@ int transfer_send_job(worker_t *w, job_t *j)
     m.gpu            = htonl(j->gpu);
     m.transfer_mode  = htonl(mode);
     m.file_size      = htonl(size);
-    m.has_checkpoint = htonl(0);         
+    m.has_checkpoint = htonl(j->ckpt ? 1 : 0);         
     snprintf(m.path, sizeof m.path, "%s", j->path);
     snprintf(m.hash, sizeof m.hash, "%s", j->hash);
 
     if (send_msg(w->fd, MSG_S_ASSIGN_JOB, &m, sizeof m) < 0)
+        return -1;
+    if (ckpt_send(w->fd, w->id, j) < 0)        /* checkpoint before any binary data (14) */
         return -1;
 
     if (mode == 1) {
