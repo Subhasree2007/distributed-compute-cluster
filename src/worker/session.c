@@ -175,7 +175,7 @@ static void finish_job(int fd, job_t *j, int st, const struct rusage *ru)
     if (cpu > j->cpu_ms) j->cpu_ms = cpu;
 
     char diag[MAX_DIAG_LEN];
-    job_state_t s = diagnose(st, j->killed_reason, j->time_s, diag, sizeof diag);
+    job_state_t s = diagnose(st, j->killed_reason, j->time_s, j->ram_mb, diag, sizeof diag);
 
     msg_job_done_t d;
     memset(&d, 0, sizeof d);
@@ -484,6 +484,12 @@ static void tick(int fd)
         send_output(fd, j);
         check_checkpoint(fd, j);
         update_telemetry(j);
+        if (j->killed_reason == KR_NONE && j->cur_ram_mb > j->ram_mb) {
+            wlog("Job %u uses %u MB, over its %u MB limit: killing", j->job_id,
+                 j->cur_ram_mb, j->ram_mb);
+            j->killed_reason = KR_MEMORY;
+            kill_job(j, SIGKILL);
+        }
         if (j->kill_at_ms && now_ms() >= j->kill_at_ms) {
             wlog("Job %u still running after SIGTERM, sending SIGKILL", j->job_id);
             kill_job(j, SIGKILL);

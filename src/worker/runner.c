@@ -73,8 +73,12 @@ pid_t run_job(uint32_t job_id, const char *path, uint32_t ram_mb, uint32_t time_
     /* 3. CPU time: soft limit = time, hard limit one second later */
     struct rlimit rl = { time_s, time_s + 1 };
     if (setrlimit(RLIMIT_CPU, &rl) < 0) child_fail("RLIMIT_CPU");
-    /* 4. memory (address space) */
-    rl.rlim_cur = rl.rlim_max = (rlim_t)ram_mb * 1024 * 1024;
+    /* 4. memory. The worker itself kills a job whose resident memory goes over
+     * ram (tick() in session.c) and reports "Memory limit exceeded".
+     * RLIMIT_AS is the OS backstop at twice ram: address space also counts
+     * libraries and reserved-but-unused mappings, and at exactly ram a leaking
+     * job only sees malloc() fail and is never killed. */
+    rl.rlim_cur = rl.rlim_max = (rlim_t)ram_mb * 2 * 1024 * 1024;
     if (setrlimit(RLIMIT_AS, &rl) < 0) child_fail("RLIMIT_AS");
     /* 5. fork-bomb guard (counted per user) */
     rl.rlim_cur = rl.rlim_max = JOB_NPROC_LIMIT;

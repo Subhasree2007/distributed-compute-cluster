@@ -18,7 +18,8 @@ static const char *sig_desc(int s)
     }
 }
 
-job_state_t diagnose(int st, kill_reason_t r, uint32_t time_s, char *out, size_t n)
+job_state_t diagnose(int st, kill_reason_t r, uint32_t time_s, uint32_t ram_mb,
+                      char *out, size_t n)
 {
     switch (r) {                               /* we killed it: report our reason */
     case KR_TIMEOUT: snprintf(out, n, "Wall-clock timeout exceeded (%us limit)", time_s);
@@ -26,6 +27,8 @@ job_state_t diagnose(int st, kill_reason_t r, uint32_t time_s, char *out, size_t
     case KR_CANCEL:  snprintf(out, n, "Cancelled");  return JOB_CANCELLED;
     case KR_PREEMPT: snprintf(out, n, "Preempted");  return JOB_QUEUED;
     case KR_MIGRATE: snprintf(out, n, "Migrated");   return JOB_QUEUED;
+    case KR_MEMORY:  snprintf(out, n, "Memory limit exceeded (%uMB limit)", ram_mb);
+                    return JOB_FAILED;
     default: break;
     }
     if (WIFEXITED(st)) {
