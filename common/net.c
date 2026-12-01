@@ -34,6 +34,16 @@ int net_write_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
+void net_no_sigpipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#else
+    (void)fd;
+#endif
+}
+
 int send_msg(int fd, uint32_t type, const void *payload, uint32_t len)
 {
     msg_hdr_t h = { htonl(type), htonl(len) };
@@ -42,12 +52,28 @@ int send_msg(int fd, uint32_t type, const void *payload, uint32_t len)
     return 0;
 }
 
+/* Read and throw away n bytes. */
+static int discard(int fd, uint32_t n)
+{
+    char tmp[1024];
+    while (n > 0) {
+        uint32_t k = n < sizeof tmp ? n : (uint32_t)sizeof tmp;
+        if (net_read_all(fd, tmp, k) < 0) return -1;
+        n -= k;
+    }
+    return 0;
+}
+
 int recv_msg(int fd, uint32_t *type, void *buf, uint32_t cap, uint32_t *len)
 {
     msg_hdr_t h;
     if (net_read_all(fd, &h, sizeof h) < 0) return -1;
     uint32_t t = ntohl(h.type), l = ntohl(h.length);
-    if (l > MAX_MSG_LEN || l > cap) return -2;
+    if (l > MAX_MSG_LEN) return -3;          /* cannot be a real frame: caller must close */
+    if (l > cap) {                           /* too big for this buffer: skip it */
+        if (discard(fd, l) < 0) return -1;
+        return -2;
+    }
     if (l && net_read_all(fd, buf, l) < 0) return -1;
     *type = t; *len = l;
     return 0;
@@ -74,6 +100,7 @@ int tcp_connect(const char *ip, int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    net_no_sigpipe(fd);
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_port = htons((uint16_t)port);
