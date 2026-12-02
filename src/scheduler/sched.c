@@ -192,19 +192,34 @@ static int try_preempt(job_t *j)
 /* ---------- scheduling pass ---------- */
 
 /* PRIORITY: every 10 s in the queue improves priority by 1, never below 1. */
-static int effective_prio(const job_t *j)
+static void age_jobs(void)
 {
-    int p = (int)j->prio;
-    if (g_algo == ALGO_PRIORITY) p -= (int)((pass_now - j->queued_at) / AGING_SECONDS);
-    return p < 1 ? 1 : p;
+    if (g_algo != ALGO_PRIORITY) return;
+    for (int i = 0; ; i++) {
+        job_t *j = jobs_slot(i);
+        if (!j) break;
+        if (j->state != JOB_QUEUED) continue;
+
+        long elapsed = (long)(pass_now - j->queued_at);
+        if (elapsed < AGING_SECONDS) continue;
+
+        uint32_t steps = (uint32_t)(elapsed / AGING_SECONDS);
+        j->queued_at += (time_t)(steps * AGING_SECONDS);
+
+        if (j->prio > 1) {
+            uint32_t old_prio = j->prio;
+            j->prio = (j->prio > steps) ? (j->prio - steps) : 1;
+            log_line("SCHEDULER", "Job %u aged: priority %u -> %u",
+                     j->id, old_prio, j->prio);
+        }
+    }
 }
 
 static int cmp_jobs(const void *a, const void *b)
 {
     const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
     if (g_algo == ALGO_PRIORITY) {
-        int px = effective_prio(x), py = effective_prio(y);
-        if (px != py) return px < py ? -1 : 1;
+        if (x->prio != y->prio) return x->prio < y->prio ? -1 : 1;
     }
     if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
     return 0;
@@ -274,6 +289,7 @@ static void run_pass(void)
     if (n == 0) return;
 
     pass_now = time(NULL);
+    age_jobs();
     qsort(order, (size_t)n, sizeof order[0], cmp_jobs);          /* step 1: order */
     usage_rebuild();
 
@@ -385,6 +401,7 @@ static void rescue_jobs(const worker_t *w)
             events_log_end(j);
         } else {
             log_line("SCHEDULER", "Job %u RUNNING -> LOST -> QUEUED", j->id);
+            j->queued_at = time(NULL);
             job_set_state_quiet(j, JOB_QUEUED);
             events_to_owner(j, "Job %u (attempt %d) moved back to QUEUED.", j->id, j->attempts);
         }
