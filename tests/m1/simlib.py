@@ -12,8 +12,8 @@ import time
 # message types (see common/protocol.h)
 LOGIN, SUBMIT, STATUS, LOGS, CANCEL, NODES, S_ACK, S_EVENT = 100, 101, 102, 103, 104, 105, 106, 107
 MIGRATE, CRONS, CANCEL_CRON, LOGS_STOP, S_NODES, S_STATUS, S_REPLY, S_LOG, S_CRONS = range(108, 117)
-REG_ACK, ASSIGN, S_CANCEL = 200, 201, 202
-W_REG, W_HB, W_PROGRESS, W_DONE, W_DRAIN = 300, 301, 302, 303, 304
+REG_ACK, ASSIGN, S_CANCEL, S_PREEMPT, S_MIGRATE, S_BINARY = 200, 201, 202, 203, 204, 205
+W_REG, W_HB, W_PROGRESS, W_DONE, W_DRAIN, W_CACHE_REPORT, W_CACHE_MISS = 300, 301, 302, 303, 304, 305, 306
 
 # job and worker states
 QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, LOST, FAILED_PERM = 1, 2, 3, 4, 5, 6, 7
@@ -172,6 +172,37 @@ def assign(w, timeout=3):
     f = struct.unpack("!8I256s65s3x", p)
     return dict(job=f[0], cores=f[1], ram=f[2], time=f[3], gpu=f[4], mode=f[5], size=f[6], ckpt=f[7],
                 path=f[8].split(b"\0")[0].decode())
+
+
+def binary(w, job, size, timeout=5):
+    """Reads the MSG_S_BINARY_DATA chunks that follow a mode 1 ASSIGN. Returns the bytes."""
+    data = b""
+    while len(data) < size:
+        ty, p = recv(w, timeout)
+        assert ty == S_BINARY, ty
+        jid, n = struct.unpack("!II", p[:8])
+        assert jid == job and n == len(p) - 8, (jid, n, len(p))
+        data += p[8:]
+    return data
+
+
+def cache_report(w, hashes):
+    body = struct.pack("!I", len(hashes))
+    for h in hashes:
+        body += h.encode().ljust(65, b"\0")
+    send(w, W_CACHE_REPORT, body)
+    time.sleep(0.15)
+
+
+def cache_miss(w, job, h):
+    send(w, W_CACHE_MISS, struct.pack("!I", job) + h.encode().ljust(65, b"\0") + b"\0" * 3)
+    time.sleep(0.05)
+
+
+def stop_msg(w, timeout=3):
+    """Next scheduler -> worker message, expected to be CANCEL, PREEMPT or MIGRATE. Returns (type, job)."""
+    ty, p = recv(w, timeout)
+    return ty, struct.unpack("!I", p[:4])[0]
 
 
 def no_assign(w, secs=1.3):

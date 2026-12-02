@@ -10,6 +10,15 @@
 #include "protocol.h"
 #include "sched.h"
 
+/* A port is a whole number from 1 to 65535; anything else is rejected. */
+static int parse_port(const char *s)
+{
+    char *end;
+    long v = strtol(s, &end, 10);
+    if (*s == '\0' || *end != '\0' || v < 1 || v > 65535) return -1;
+    return (int)v;
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", prog);
@@ -20,19 +29,21 @@ int main(int argc, char **argv)
 {
     if (argc < 3) usage(argv[0]);
 
-    int port = atoi(argv[1]);
+    int port = parse_port(argv[1]);
     int disc_port = DEFAULT_PORT_DISC;
-    if (port < 1 || port > 65535) usage(argv[0]);
+    if (port < 0) usage(argv[0]);
 
     if (strcmp(argv[2], "FIFO") == 0)          g_algo = ALGO_FIFO;
     else if (strcmp(argv[2], "PRIORITY") == 0) g_algo = ALGO_PRIORITY;
     else usage(argv[0]);
 
     for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc)
-            disc_port = atoi(argv[++i]);
-        else
+        if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
+            disc_port = parse_port(argv[++i]);
+            if (disc_port < 0) usage(argv[0]);
+        } else {
             usage(argv[0]);
+        }
     }
 
     signal(SIGPIPE, SIG_IGN);

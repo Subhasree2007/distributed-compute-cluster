@@ -21,6 +21,7 @@
 #define AGING_SECONDS    10
 #define SUSPECT_AFTER_MS 2500     /* one missed heartbeat (2 s) plus a little slack */
 #define DEAD_AFTER_MS    6500     /* three missed heartbeats (6 s) plus a little slack */
+#define MAX_USERS        256      /* distinct users tracked for fair-share quotas */
 
 sched_algo_t g_algo = ALGO_FIFO;
 
@@ -30,6 +31,163 @@ static int    dirty;
 static long   last_pass_ms, last_check_ms;
 
 void sched_kick(void) { dirty = 1; }
+
+/* ---------- fair-share quotas (11) ---------- */
+
+/* Cores held by each user's RUNNING jobs, rebuilt at the start of every pass
+ * and updated as the pass starts jobs. */
+typedef struct {
+    char     user[MAX_USERNAME];
+    uint32_t cores;
+} usage_t;
+
+static usage_t  usage[MAX_USERS];
+static int      nusage;
+static uint32_t cluster_cores;      /* total cores of every worker that is not DEAD */
+
+static usage_t *usage_of(const char *user)
+{
+    for (int i = 0; i < nusage; i++)
+        if (strcmp(usage[i].user, user) == 0) return &usage[i];
+    if (nusage == MAX_USERS) return NULL;
+    usage_t *u = &usage[nusage++];
+    snprintf(u->user, sizeof u->user, "%s", user);
+    u->cores = 0;
+    return u;
+}
+
+static void usage_rebuild(void)
+{
+    nusage = 0;
+    cluster_cores = 0;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        worker_t *w = workers_slot(i);
+        if (w && w->state != W_DEAD) cluster_cores += w->total_cores;
+    }
+    for (int i = 0; ; i++) {
+        job_t *j = jobs_slot(i);
+        if (!j) break;
+        if (j->state != JOB_RUNNING) continue;
+        usage_t *u = usage_of(j->user);
+        if (u) u->cores += j->cores;
+    }
+}
+
+/* More than 50% of the cluster's cores. Exactly 50% is not over quota. */
+static int over_quota(const char *user)
+{
+    usage_t *u = usage_of(user);
+    return u && cluster_cores > 0 && 2ull * u->cores > cluster_cores;
+}
+
+/* If j's user is over quota and a different user, who is not, still has a QUEUED
+ * job in this pass, returns that job: j must be skipped in its favour. */
+static job_t *quota_rival(const job_t *j, job_t **list, int n)
+{
+    if (!over_quota(j->user)) return NULL;
+    for (int i = 0; i < n; i++) {
+        job_t *k = list[i];
+        if (k->state != JOB_QUEUED || strcmp(k->user, j->user) == 0) continue;
+        if (!over_quota(k->user)) return k;
+    }
+    return NULL;
+}
+
+/* ---------- preemption (10) ---------- */
+
+/* A preempted job waits until the priority 1 job that took its resources has
+ * started. If that job is cancelled or fails first, the hold is released. */
+static int held_for_preemptor(job_t *j)
+{
+    if (!j->preempt_for) return 0;
+    job_t *p = jobs_find(j->preempt_for);
+    if (p && p->state == JOB_QUEUED) return 1;
+    j->preempt_for = 0;
+    return 0;
+}
+
+/* Victim order: lowest priority (highest number) first, then most recently submitted. */
+static int cmp_victims(const void *a, const void *b)
+{
+    const job_t *x = *(job_t *const *)a, *y = *(job_t *const *)b;
+    if (x->prio != y->prio) return x->prio > y->prio ? -1 : 1;
+    if (x->seq != y->seq)   return x->seq > y->seq ? -1 : 1;
+    return 0;
+}
+
+/* Fills victims[] with just enough preemptible jobs on w to fit j, in victim order.
+ * Returns how many, or -1 if killing every preemptible job there is still not enough. */
+static int pick_victims(const worker_t *w, const job_t *j, job_t **victims)
+{
+    if (w->state != W_ALIVE || w->total_cores < j->cores ||
+        w->total_ram < j->ram_mb || w->total_gpu < j->gpu)
+        return -1;
+    static job_t *cand[MAX_JOBS];
+    int nc = 0;
+    for (int i = 0; ; i++) {
+        job_t *k = jobs_slot(i);
+        if (!k) break;
+        if (k->state == JOB_RUNNING && k->worker_id == w->id && k->preemptible &&
+            !k->preempting && !k->cancel_by[0] && k->excluded_worker != w->id)
+            cand[nc++] = k;
+    }
+    qsort(cand, (size_t)nc, sizeof cand[0], cmp_victims);
+
+    uint32_t cores = w->free_cores, ram = w->free_ram, gpu = w->free_gpu;
+    int nv = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cores >= j->cores && ram >= j->ram_mb && gpu >= j->gpu) break;
+        victims[nv++] = cand[i];
+        cores += cand[i]->cores;
+        ram   += cand[i]->ram_mb;
+        gpu   += cand[i]->gpu;
+    }
+    if (cores < j->cores || ram < j->ram_mb || gpu < j->gpu) return -1;
+    return nv;
+}
+
+/* Step 4 for a priority 1 job: kill just enough preemptible jobs on one worker.
+ * Returns 1 if a preemption is under way for j, 0 if none is possible. */
+static int try_preempt(job_t *j)
+{
+    if (j->prio != 1) return 0;
+
+    for (int i = 0; ; i++) {                       /* already waiting for kills to finish? */
+        job_t *k = jobs_slot(i);
+        if (!k) break;
+        if (k->preempting && k->preempt_for == j->id && k->state == JOB_RUNNING) return 1;
+    }
+
+    static job_t *vict[MAX_JOBS], *best[MAX_JOBS];
+    worker_t *target = NULL;
+    int nbest = 0;
+    for (int i = 0; i < MAX_WORKERS; i++) {        /* the worker needing the fewest kills */
+        worker_t *w = workers_slot(i);
+        if (!w || w->fd < 0) continue;
+        int nv = pick_victims(w, j, vict);
+        if (nv <= 0 || (target && nv >= nbest)) continue;
+        target = w;
+        nbest = nv;
+        memcpy(best, vict, (size_t)nv * sizeof vict[0]);
+    }
+    if (!target) return 0;
+
+    for (int i = 0; i < nbest; i++) {
+        job_t *k = best[i];
+        msg_cancel_job_t m = { htonl(k->id) };
+        if (send_msg(target->fd, MSG_S_PREEMPT_JOB, &m, sizeof m) < 0) {
+            log_line("SCHEDULER", "Could not send preemption of Job %u to Worker %d", k->id, target->id);
+            return 0;
+        }
+        k->preempting = 1;
+        k->preempt_for = j->id;
+        log_line("SCHEDULER", "Job %u (prio %u) preempted on Worker %d to make room for Job %u (prio 1)",
+                 k->id, k->prio, target->id, j->id);
+        events_to_owner(k, "Job %u is being preempted on Worker %d for priority 1 Job %u.",
+                        k->id, target->id, j->id);
+    }
+    return 1;
+}
 
 /* ---------- scheduling pass ---------- */
 
@@ -117,22 +275,32 @@ static void run_pass(void)
 
     pass_now = time(NULL);
     qsort(order, (size_t)n, sizeof order[0], cmp_jobs);          /* step 1: order */
+    usage_rebuild();
 
     for (int i = 0; i < n; i++) {
         job_t *j = order[i];
+
+        if (held_for_preemptor(j)) continue;                      /* preempted-job hold (10) */
+
+        job_t *rival = quota_rival(j, order, n);                  /* quota check (11) */
+        if (rival) {
+            if (j->quota_logged_for != rival->id) {               /* once per pair, not every tick */
+                log_line("SCHEDULER", "Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",
+                         j->id, j->user, rival->id, rival->user);
+                j->quota_logged_for = rival->id;
+            }
+            continue;
+        }
+
         worker_t *second;
         worker_t *w = choose_worker(j, &second);                  /* steps 2 and 3 */
-
-        if (w && transfer_send_job(w, j) < 0) {
-            log_line("SCHEDULER", "Could not send Job %u to Worker %d", j->id, w->id);
-            w = NULL;
-        }
         if (!w) {                                                 /* step 4: no match */
+            try_preempt(j);
             if (g_algo == ALGO_FIFO) break;
             continue;
         }
 
-        if (second) {
+        if (second) {                                             /* log the decision first */
             char why[96];
             why_chosen(w, second, j, why, sizeof why);
             log_line("SCHEDULER", "Job %u -> Worker %d (chosen over %d: %s)",
@@ -140,8 +308,14 @@ static void run_pass(void)
         } else {
             log_line("SCHEDULER", "Job %u -> Worker %d (only qualifying worker)", j->id, w->id);
         }
+        if (transfer_send_job(w, j) < 0) {                        /* ASSIGN, then binary or "cached" */
+            log_line("SCHEDULER", "Could not send Job %u to Worker %d, it stays QUEUED", j->id, w->id);
+            continue;
+        }
 
         workers_reserve(w, j);
+        usage_t *u = usage_of(j->user);
+        if (u) u->cores += j->cores;
         j->worker_id = w->id;
         j->excluded_worker = 0;                  /* a migration only steers this one start */
         j->diagnosis[0] = '\0';                  /* "Migrated"/"Preempted" was about the last run */
@@ -196,6 +370,8 @@ static void rescue_jobs(const worker_t *w)
         if (!j) break;
         if (j->state != JOB_RUNNING || j->worker_id != w->id) continue;
         j->worker_id = 0;
+        j->preempting = 0;                         /* the worker died first: a normal rescue */
+        j->preempt_for = 0;
 
         if (j->cancel_by[0]) {                    /* the user wanted it dead anyway */
             job_set_state(j, JOB_CANCELLED, "(worker lost after cancel request)");
