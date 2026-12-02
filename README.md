@@ -1,5 +1,7 @@
-# courseproject
-# Worker (Member 2)
+]633;E;cat /tmp/mine_new.md;59151241-b64d-4e12-aaad-f0ae08817dd5]633;C
+---
+
+# Part 3: Worker and checkpoints (Member 2)
 
 The worker is the program that actually runs jobs. It finds the scheduler, tells it how many
 cores / RAM / GPUs it has, and then runs whatever jobs it is given inside a small sandbox. While a
