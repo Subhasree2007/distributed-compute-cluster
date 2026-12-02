@@ -183,6 +183,43 @@ static int on_cancel(conn_t *c, const void *buf, uint32_t len)
     return 0;
 }
 
+/* migrate <id> (14): the worker sends the job SIGTERM, then SIGKILL 2 s later,
+ * and reports it back as QUEUED; the pass then starts it on another worker,
+ * which resumes it from its newest checkpoint. */
+static int on_migrate(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_job_ref_t) || c->kind != CONN_CLIENT) return -1;
+    msg_job_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    uint32_t id = ntohl(r.job_id);
+    job_t *j = jobs_find(id);
+    if (!j) { send_reply(c, 0, "No such job: %u", id); return 0; }
+    if (j->state != JOB_RUNNING) {
+        send_reply(c, 0, "Job %u is %s, not RUNNING: nothing to migrate.", id, job_state_name(j->state));
+        return 0;
+    }
+    if (j->excluded_worker == j->worker_id) {
+        send_reply(c, 1, "Migration already requested for Job %u.", id);
+        return 0;
+    }
+    worker_t *w = workers_by_id(j->worker_id);
+    msg_cancel_job_t m = { htonl(id) };
+    if (!w || w->fd < 0 || send_msg(w->fd, MSG_S_MIGRATE_JOB, &m, sizeof m) < 0) {
+        send_reply(c, 0, "Job %u: its worker is unreachable, cannot migrate.", id);
+        return 0;
+    }
+    j->excluded_worker = w->id;                  /* the next start avoids this worker */
+    log_line("SCHEDULER", "Job %u migrate requested by %s: stopping it on Worker %d",
+             id, c->user, w->id);
+    if (j->ckpt)
+        send_reply(c, 1, "Migrating Job %u off Worker %d. It will resume from checkpoint #%u.",
+                   id, w->id, j->ckpt_seq);
+    else
+        send_reply(c, 1, "Migrating Job %u off Worker %d. It has no checkpoint yet, so it restarts from the beginning.",
+                   id, w->id);
+    return 0;
+}
+
 static int on_logs(conn_t *c, const void *buf, uint32_t len)
 {
     if (len != sizeof(msg_logs_req_t) || c->kind != CONN_CLIENT) return -1;
@@ -223,7 +260,7 @@ int handlers_client_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
     case MSG_C_CANCEL:    return on_cancel(c, buf, len);
     case MSG_C_LOGS:      return on_logs(c, buf, len);
     case MSG_C_LOGS_STOP: return on_logs_stop(c, buf, len);
-    case MSG_C_MIGRATE:
+    case MSG_C_MIGRATE:   return on_migrate(c, buf, len);
     case MSG_C_CRONS:
     case MSG_C_CANCEL_CRON:
         send_reply(c, 0, "Not supported yet.");     /* Sections 12 and 14 */

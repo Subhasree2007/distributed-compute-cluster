@@ -169,7 +169,11 @@ static int on_job_done(conn_t *c, const void *buf, uint32_t len)
         if (j->attempts > 0) j->attempts--;
         j->worker_id = 0;
         job_set_state(j, JOB_QUEUED, "(stopped by worker, no attempt used)");
-        events_to_owner(j, "Job %u stopped on Worker %d and moved back to QUEUED.", j->id, w->id);
+        if (j->ckpt)
+            events_to_owner(j, "Job %u stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%u.",
+                            j->id, w->id, j->ckpt_seq);
+        else
+            events_to_owner(j, "Job %u stopped on Worker %d and moved back to QUEUED.", j->id, w->id);
         break;
     default:                                     /* JOB_FAILED or anything unexpected */
         job_set_state(j, JOB_FAILED, NULL);

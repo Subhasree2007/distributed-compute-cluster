@@ -68,11 +68,15 @@ static int prefer(const worker_t *a, const worker_t *b)
 static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
 {
     worker_t *best = NULL, *second = NULL;
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        worker_t *w = workers_slot(i);
-        if (!w || !qualifies(w, j)) continue;
-        if (!best || prefer(w, best))            { second = best; best = w; }
-        else if (!second || prefer(w, second))   { second = w; }
+    /* A just-migrated job skips the worker it left, unless no other worker qualifies (14). */
+    for (int skip = j->excluded_worker; ; skip = 0) {
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            worker_t *w = workers_slot(i);
+            if (!w || !qualifies(w, j) || w->id == skip) continue;
+            if (!best || prefer(w, best))            { second = best; best = w; }
+            else if (!second || prefer(w, second))   { second = w; }
+        }
+        if (best || !skip) break;
     }
     *runner_up = second;
     return best;
@@ -146,6 +150,8 @@ static void run_pass(void)
 
         workers_reserve(w, j);
         j->worker_id = w->id;
+        j->excluded_worker = 0;                  /* a migration only steers this one start */
+        j->diagnosis[0] = '\0';                  /* "Migrated"/"Preempted" was about the last run */
         j->attempts++;
         job_set_state(j, JOB_RUNNING, NULL);
         if (j->attempts > 1)
