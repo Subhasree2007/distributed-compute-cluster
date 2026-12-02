@@ -12,3 +12,16 @@ cache/
 .idea/
 .DS_Store
 __pycache__/
+# sample_test binaries (built with make in sample_test/)
+/sample_test/hello
+/sample_test/quick
+/sample_test/medium
+/sample_test/long
+/sample_test/hold
+/sample_test/nap
+/sample_test/spin
+/sample_test/leak
+/sample_test/segv
+/sample_test/exit3
+/sample_test/counter
+/sample_test/forkbomb
