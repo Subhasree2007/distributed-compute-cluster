@@ -56,10 +56,14 @@ static int qualifies(const worker_t *w, const job_t *j)
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
-/* Step 3 tiebreak (4D): lower CPU load, then fewer running jobs.
- * Section 13 will put "idle" and "binary cached" in front of these. */
-static int prefer(const worker_t *a, const worker_t *b)
+/* Step 3 tiebreak, in this order (4D and 13):
+ * idle > binary cached > lower CPU load > fewer running jobs > lower id. */
+static int prefer(const worker_t *a, const worker_t *b, const job_t *j)
 {
+    int ia = a->running_jobs == 0, ib = b->running_jobs == 0;
+    if (ia != ib) return ia;
+    int ca = worker_has_hash(a, j->hash), cb = worker_has_hash(b, j->hash);
+    if (ca != cb) return ca;
     if (a->cpu_load != b->cpu_load) return a->cpu_load < b->cpu_load;
     if (a->running_jobs != b->running_jobs) return a->running_jobs < b->running_jobs;
     return a->id < b->id;
@@ -71,16 +75,23 @@ static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
     for (int i = 0; i < MAX_WORKERS; i++) {
         worker_t *w = workers_slot(i);
         if (!w || !qualifies(w, j)) continue;
-        if (!best || prefer(w, best))            { second = best; best = w; }
-        else if (!second || prefer(w, second))   { second = w; }
+        if (!best || prefer(w, best, j))          { second = best; best = w; }
+        else if (!second || prefer(w, second, j)) { second = w; }
     }
     *runner_up = second;
     return best;
 }
 
-static void why_chosen(const worker_t *win, const worker_t *lose, char *buf, size_t n)
+/* Explains the first tiebreak rule that separated the winner from the runner-up. */
+static void why_chosen(const worker_t *win, const worker_t *lose, const job_t *j, char *buf, size_t n)
 {
-    if (win->cpu_load != lose->cpu_load)
+    int iw = win->running_jobs == 0, il = lose->running_jobs == 0;
+    int cw = worker_has_hash(win, j->hash), cl = worker_has_hash(lose, j->hash);
+    if (iw != il)
+        snprintf(buf, n, "idle vs busy");
+    else if (cw != cl)
+        snprintf(buf, n, "binary cached vs not cached, both %s", iw ? "idle" : "busy");
+    else if (win->cpu_load != lose->cpu_load)
         snprintf(buf, n, "CPU %u%% vs %u%%", win->cpu_load, lose->cpu_load);
     else if (win->running_jobs != lose->running_jobs)
         snprintf(buf, n, "CPU tied at %u%%, %d running jobs vs %d",
@@ -118,7 +129,7 @@ static void run_pass(void)
 
         if (second) {
             char why[96];
-            why_chosen(w, second, why, sizeof why);
+            why_chosen(w, second, j, why, sizeof why);
             log_line("SCHEDULER", "Job %u -> Worker %d (chosen over %d: %s)",
                      j->id, w->id, second->id, why);
         } else {
