@@ -115,7 +115,7 @@ s = Sched(18204, "FIFO", "adv4")
 w, _ = worker(18204, 4, 2048)
 m = client(18204, "mdot"); k = client(18204, "kaush")
 sub(m, "./big", 3, 10, 60, 2); check(assign(w)["job"] == 1, "mdot's 3-core job runs")
-sub(m, "./more", 2, 10, 60, 1)               # higher priority than kaush's job
+sub(m, "./more", 2, 10, 60, 1)                  # higher priority than kaush's job
 sub(k, "./small", 1, 10, 60, 3)
 a = assign(w)
 check(a["job"] == 3, "mdot over quota (3/4 cores): kaush's job runs instead")
@@ -164,7 +164,7 @@ sub(l, "./P", 2, 4000, 60, 1)                           # job 2: RAM never fits
 check(no_assign(w, 1.2), "no preemption when killing cannot free enough")
 sub(l, "./Q", 2, 10, 60, 1)                             # job 3
 check(stop_msg(w) == (S_PREEMPT, 1), "job 1 preempted for job 3")
-cancel(v, 3)                                               # v gets no events
+cancel(v, 3)                                            # v gets no events
 done(w, 1, QUEUED, 0, b"Preempted")
 check(assign(w)["job"] == 1, "prio 1 job cancelled before starting: hold released, job 1 runs again")
 s.stop()

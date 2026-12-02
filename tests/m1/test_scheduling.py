@@ -29,7 +29,7 @@ try:
     c.recv(1); check(False, "kaush job leaked to lordz")
 except socket.timeout:
     print("PASS: events go only to the owner")
-check(submit(c, "./x", 1, 10, 5, 2, deps=[1])[1] == 2, "dependencies are refused until Section 8 exists")
+check(submit(c, "./x", 1, 10, 5, 2, deps=[999])[1] == 4, "dependency on an unknown job gets BAD_DEP")
 s.stop()
 check("Job 1 SUBMITTED by lordz" in s.text(), "log: Job 1 SUBMITTED by lordz")
 

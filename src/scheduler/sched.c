@@ -6,13 +6,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "checkpoint.h"
 #include "conn.h"
+#include "cron.h"
+#include "deps.h"
+#include "transfer.h"
 #include "events.h"
 #include "jobs.h"
 #include "log.h"
 #include "net.h"
 #include "sched.h"
-#include "transfer.h"
 #include "workers.h"
 
 #define AGING_SECONDS    10
@@ -79,11 +82,11 @@ static int over_quota(const char *user)
 
 /* If j's user is over quota and a different user, who is not, still has a QUEUED
  * job in this pass, returns that job: j must be skipped in its favour. */
-static job_t *quota_rival(const job_t *j, job_t **order_list, int n)
+static job_t *quota_rival(const job_t *j, job_t **list, int n)
 {
     if (!over_quota(j->user)) return NULL;
     for (int i = 0; i < n; i++) {
-        job_t *k = order_list[i];
+        job_t *k = list[i];
         if (k->state != JOB_QUEUED || strcmp(k->user, j->user) == 0) continue;
         if (!over_quota(k->user)) return k;
     }
@@ -125,7 +128,7 @@ static int pick_victims(const worker_t *w, const job_t *j, job_t **victims)
         job_t *k = jobs_slot(i);
         if (!k) break;
         if (k->state == JOB_RUNNING && k->worker_id == w->id && k->preemptible &&
-            !k->preempting && !k->cancel_by[0])
+            !k->preempting && !k->cancel_by[0] && k->excluded_worker != w->id)
             cand[nc++] = k;
     }
     qsort(cand, (size_t)nc, sizeof cand[0], cmp_victims);
@@ -214,14 +217,12 @@ static int qualifies(const worker_t *w, const job_t *j)
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
-/* Step 3 tiebreak, in this order (4D and 13):
- * idle > binary cached > lower CPU load > fewer running jobs > lower id. */
 static int prefer(const worker_t *a, const worker_t *b, const job_t *j)
 {
-    int ia = a->running_jobs == 0, ib = b->running_jobs == 0;
-    if (ia != ib) return ia;
-    int ca = worker_has_hash(a, j->hash), cb = worker_has_hash(b, j->hash);
-    if (ca != cb) return ca;
+    int a_idle = a->running_jobs == 0, b_idle = b->running_jobs == 0;
+    if (a_idle != b_idle) return a_idle;
+    int a_has = worker_has_hash(a, j->hash), b_has = worker_has_hash(b, j->hash);
+    if (a_has != b_has) return a_has;
     if (a->cpu_load != b->cpu_load) return a->cpu_load < b->cpu_load;
     if (a->running_jobs != b->running_jobs) return a->running_jobs < b->running_jobs;
     return a->id < b->id;
@@ -230,25 +231,28 @@ static int prefer(const worker_t *a, const worker_t *b, const job_t *j)
 static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
 {
     worker_t *best = NULL, *second = NULL;
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        worker_t *w = workers_slot(i);
-        if (!w || !qualifies(w, j)) continue;
-        if (!best || prefer(w, best, j))          { second = best; best = w; }
-        else if (!second || prefer(w, second, j)) { second = w; }
+    /* A just-migrated job skips the worker it left, unless no other worker qualifies (14). */
+    for (int skip = j->excluded_worker; ; skip = 0) {
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            worker_t *w = workers_slot(i);
+            if (!w || !qualifies(w, j) || w->id == skip) continue;
+            if (!best || prefer(w, best, j))            { second = best; best = w; }
+            else if (!second || prefer(w, second, j))   { second = w; }
+        }
+        if (best || !skip) break;
     }
     *runner_up = second;
     return best;
 }
 
-/* Explains the first tiebreak rule that separated the winner from the runner-up. */
 static void why_chosen(const worker_t *win, const worker_t *lose, const job_t *j, char *buf, size_t n)
 {
-    int iw = win->running_jobs == 0, il = lose->running_jobs == 0;
-    int cw = worker_has_hash(win, j->hash), cl = worker_has_hash(lose, j->hash);
-    if (iw != il)
+    int w_idle = win->running_jobs == 0, l_idle = lose->running_jobs == 0;
+    int w_has = worker_has_hash(win, j->hash), l_has = worker_has_hash(lose, j->hash);
+    if (w_idle != l_idle)
         snprintf(buf, n, "idle vs busy");
-    else if (cw != cl)
-        snprintf(buf, n, "binary cached vs not cached, both %s", iw ? "idle" : "busy");
+    else if (w_has != l_has)
+        snprintf(buf, n, "binary cached vs not cached, both %s", w_idle ? "idle" : "busy");
     else if (win->cpu_load != lose->cpu_load)
         snprintf(buf, n, "CPU %u%% vs %u%%", win->cpu_load, lose->cpu_load);
     else if (win->running_jobs != lose->running_jobs)
@@ -257,6 +261,7 @@ static void why_chosen(const worker_t *win, const worker_t *lose, const job_t *j
     else
         snprintf(buf, n, "all tied, lowest worker id");
 }
+
 
 static void run_pass(void)
 {
@@ -275,9 +280,9 @@ static void run_pass(void)
     for (int i = 0; i < n; i++) {
         job_t *j = order[i];
 
-        if (held_for_preemptor(j)) continue;                      /* preempted-job hold */
+        if (held_for_preemptor(j)) continue;                      /* preempted-job hold (10) */
 
-        job_t *rival = quota_rival(j, order, n);                  /* between steps 1 and 2 */
+        job_t *rival = quota_rival(j, order, n);                  /* quota check (11) */
         if (rival) {
             if (j->quota_logged_for != rival->id) {               /* once per pair, not every tick */
                 log_line("SCHEDULER", "Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",
@@ -289,18 +294,13 @@ static void run_pass(void)
 
         worker_t *second;
         worker_t *w = choose_worker(j, &second);                  /* steps 2 and 3 */
-
-        if (w && transfer_send_job(w, j) < 0) {      /* ASSIGN, then binary or "cached" */
-            log_line("SCHEDULER", "Could not send Job %u to Worker %d", j->id, w->id);
-            w = NULL;
-        }
         if (!w) {                                                 /* step 4: no match */
             try_preempt(j);
             if (g_algo == ALGO_FIFO) break;
             continue;
         }
 
-        if (second) {
+        if (second) {                                             /* log the decision first */
             char why[96];
             why_chosen(w, second, j, why, sizeof why);
             log_line("SCHEDULER", "Job %u -> Worker %d (chosen over %d: %s)",
@@ -308,11 +308,17 @@ static void run_pass(void)
         } else {
             log_line("SCHEDULER", "Job %u -> Worker %d (only qualifying worker)", j->id, w->id);
         }
+        if (transfer_send_job(w, j) < 0) {                        /* ASSIGN, then binary or "cached" */
+            log_line("SCHEDULER", "Could not send Job %u to Worker %d, it stays QUEUED", j->id, w->id);
+            continue;
+        }
 
         workers_reserve(w, j);
         usage_t *u = usage_of(j->user);
         if (u) u->cores += j->cores;
         j->worker_id = w->id;
+        j->excluded_worker = 0;                  /* a migration only steers this one start */
+        j->diagnosis[0] = '\0';                  /* "Migrated"/"Preempted" was about the last run */
         j->attempts++;
         job_set_state(j, JOB_RUNNING, NULL);
         if (j->attempts > 1)
@@ -416,6 +422,8 @@ static void check_heartbeats(void)
 void sched_tick(void)
 {
     long now = mono_ms();
+    cron_tick();      /* Section 12: inject due copies */
+    deps_update();    /* Section 8: WAITING -> QUEUED / CANCELLED */
     if (now - last_check_ms >= 100) {              /* cheap, but not on every message */
         last_check_ms = now;
         check_heartbeats();
