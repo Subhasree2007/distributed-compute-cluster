@@ -35,6 +35,7 @@ typedef struct {
     char    *ckpt;                          /* newest checkpoint (14), NULL if none */
     uint32_t ckpt_len, ckpt_seq;
     time_t   ckpt_at;                       /* when it arrived, for its age in status */
+    uint32_t quota_logged_for;
 } job_t;
 
 /* Creates a QUEUED job. Returns NULL if the job table is full. */

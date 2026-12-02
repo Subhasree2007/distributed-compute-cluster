@@ -18,6 +18,7 @@
 #define AGING_SECONDS    10
 #define SUSPECT_AFTER_MS 2500     /* one missed heartbeat (2 s) plus a little slack */
 #define DEAD_AFTER_MS    6500     /* three missed heartbeats (6 s) plus a little slack */
+#define MAX_USERS        256      /* distinct users tracked for fair-share quotas */
 
 sched_algo_t g_algo = ALGO_FIFO;
 
@@ -27,6 +28,67 @@ static int    dirty;
 static long   last_pass_ms, last_check_ms;
 
 void sched_kick(void) { dirty = 1; }
+
+/* ---------- fair-share quotas (11) ---------- */
+
+/* Cores held by each user's RUNNING jobs, rebuilt at the start of every pass
+ * and updated as the pass starts jobs. */
+typedef struct {
+    char     user[MAX_USERNAME];
+    uint32_t cores;
+} usage_t;
+
+static usage_t  usage[MAX_USERS];
+static int      nusage;
+static uint32_t cluster_cores;      /* total cores of every worker that is not DEAD */
+
+static usage_t *usage_of(const char *user)
+{
+    for (int i = 0; i < nusage; i++)
+        if (strcmp(usage[i].user, user) == 0) return &usage[i];
+    if (nusage == MAX_USERS) return NULL;
+    usage_t *u = &usage[nusage++];
+    snprintf(u->user, sizeof u->user, "%s", user);
+    u->cores = 0;
+    return u;
+}
+
+static void usage_rebuild(void)
+{
+    nusage = 0;
+    cluster_cores = 0;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        worker_t *w = workers_slot(i);
+        if (w && w->state != W_DEAD) cluster_cores += w->total_cores;
+    }
+    for (int i = 0; ; i++) {
+        job_t *j = jobs_slot(i);
+        if (!j) break;
+        if (j->state != JOB_RUNNING) continue;
+        usage_t *u = usage_of(j->user);
+        if (u) u->cores += j->cores;
+    }
+}
+
+/* More than 50% of the cluster's cores. Exactly 50% is not over quota. */
+static int over_quota(const char *user)
+{
+    usage_t *u = usage_of(user);
+    return u && cluster_cores > 0 && 2ull * u->cores > cluster_cores;
+}
+
+/* If j's user is over quota and a different user, who is not, still has a QUEUED
+ * job in this pass, returns that job: j must be skipped in its favour. */
+static job_t *quota_rival(const job_t *j, job_t **order_list, int n)
+{
+    if (!over_quota(j->user)) return NULL;
+    for (int i = 0; i < n; i++) {
+        job_t *k = order_list[i];
+        if (k->state != JOB_QUEUED || strcmp(k->user, j->user) == 0) continue;
+        if (!over_quota(k->user)) return k;
+    }
+    return NULL;
+}
 
 /* ---------- scheduling pass ---------- */
 
@@ -112,9 +174,21 @@ static void run_pass(void)
 
     pass_now = time(NULL);
     qsort(order, (size_t)n, sizeof order[0], cmp_jobs);          /* step 1: order */
+    usage_rebuild();
 
     for (int i = 0; i < n; i++) {
         job_t *j = order[i];
+
+        job_t *rival = quota_rival(j, order, n);                  /* between steps 1 and 2 */
+        if (rival) {
+            if (j->quota_logged_for != rival->id) {               /* once per pair, not every tick */
+                log_line("SCHEDULER", "Skipping Job %u (user %s, quota exceeded) in favor of Job %u (user %s)",
+                         j->id, j->user, rival->id, rival->user);
+                j->quota_logged_for = rival->id;
+            }
+            continue;
+        }
+
         worker_t *second;
         worker_t *w = choose_worker(j, &second);                  /* steps 2 and 3 */
 
@@ -137,6 +211,8 @@ static void run_pass(void)
         }
 
         workers_reserve(w, j);
+        usage_t *u = usage_of(j->user);
+        if (u) u->cores += j->cores;
         j->worker_id = w->id;
         j->attempts++;
         job_set_state(j, JOB_RUNNING, NULL);
