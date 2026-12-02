@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "cron.h"
 #include "deps.h"
 #include "events.h"
@@ -149,7 +150,11 @@ static int on_status(conn_t *c, const void *buf, uint32_t len)
         snprintf(s.user, sizeof s.user, "%s", j->user);
         snprintf(s.path, sizeof s.path, "%s", j->path);
         snprintf(s.diagnosis, sizeof s.diagnosis, "%s", j->diagnosis);
-        /* ckpt_seq, ckpt_size, ckpt_age_s stay 0 until checkpoints (Section 14) */
+        if (j->ckpt) {
+            s.ckpt_seq   = htonl(j->ckpt_seq);
+            s.ckpt_size  = htonl(j->ckpt_len);
+            s.ckpt_age_s = htonl((uint32_t)(time(NULL) - j->ckpt_at));
+        }
     }
     return send_msg(c->fd, MSG_S_STATUS, &s, sizeof s) < 0 ? -1 : 0;
 }
@@ -190,6 +195,43 @@ static int on_cancel(conn_t *c, const void *buf, uint32_t len)
         send_reply(c, 0, "Job %u is already %s.", id, job_state_name(j->state));
     }
     sched_kick();
+    return 0;
+}
+
+/* migrate <id> (14): the worker sends the job SIGTERM, then SIGKILL 2 s later,
+ * and reports it back as QUEUED; the pass then starts it on another worker,
+ * which resumes it from its newest checkpoint. */
+static int on_migrate(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_job_ref_t) || c->kind != CONN_CLIENT) return -1;
+    msg_job_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    uint32_t id = ntohl(r.job_id);
+    job_t *j = jobs_find(id);
+    if (!j) { send_reply(c, 0, "No such job: %u", id); return 0; }
+    if (j->state != JOB_RUNNING) {
+        send_reply(c, 0, "Job %u is %s, not RUNNING: nothing to migrate.", id, job_state_name(j->state));
+        return 0;
+    }
+    if (j->excluded_worker == j->worker_id) {
+        send_reply(c, 1, "Migration already requested for Job %u.", id);
+        return 0;
+    }
+    worker_t *w = workers_by_id(j->worker_id);
+    msg_cancel_job_t m = { htonl(id) };
+    if (!w || w->fd < 0 || send_msg(w->fd, MSG_S_MIGRATE_JOB, &m, sizeof m) < 0) {
+        send_reply(c, 0, "Job %u: its worker is unreachable, cannot migrate.", id);
+        return 0;
+    }
+    j->excluded_worker = w->id;                  /* the next start avoids this worker */
+    log_line("SCHEDULER", "Job %u migrate requested by %s: stopping it on Worker %d",
+             id, c->user, w->id);
+    if (j->ckpt)
+        send_reply(c, 1, "Migrating Job %u off Worker %d. It will resume from checkpoint #%u.",
+                   id, w->id, j->ckpt_seq);
+    else
+        send_reply(c, 1, "Migrating Job %u off Worker %d. It has no checkpoint yet, so it restarts from the beginning.",
+                   id, w->id);
     return 0;
 }
 
@@ -246,9 +288,7 @@ int handlers_client_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
     case MSG_C_LOGS_STOP: return on_logs_stop(c, buf, len);
     case MSG_C_CRONS:       return cron_send_list(c->fd) < 0 ? -1 : 0;
     case MSG_C_CANCEL_CRON: return on_cancel_cron(c, buf, len);
-    case MSG_C_MIGRATE:
-        send_reply(c, 0, "Not supported yet.");     /* Section 14 */
-        return 0;
+    case MSG_C_MIGRATE:     return on_migrate(c, buf, len);
     default:
         log_line("SCHEDULER", "Client message type %u not handled yet", type);
         return 0;

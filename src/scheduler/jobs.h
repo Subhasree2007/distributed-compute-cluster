@@ -32,6 +32,9 @@ typedef struct {
     char     cancel_by[MAX_USERNAME];       /* who asked for the cancel, "" if nobody */
     char    *out;                           /* last JOB_OUTPUT_CAP bytes of output, a ring */
     uint64_t out_total;                     /* bytes of output ever received */
+    char    *ckpt;                          /* newest checkpoint (14), NULL if none */
+    uint32_t ckpt_len, ckpt_seq;
+    time_t   ckpt_at;                       /* when it arrived, for its age in status */
 } job_t;
 
 /* Creates a QUEUED job. Returns NULL if the job table is full. */
