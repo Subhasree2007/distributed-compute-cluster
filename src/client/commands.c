@@ -3,7 +3,6 @@
 #include "commands.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,29 +108,18 @@ static const char *worker_state_str(uint32_t s)
     return s < sizeof n / sizeof n[0] ? n[s] : "UNKNOWN";
 }
 
-/* Resolve paths containing '/' via realpath() so the scheduler finds them
- * regardless of working directory; pass bare names (e.g. "ls") unchanged. */
+/* The scheduler reads the binary, so send the path exactly as typed: the
+ * scheduler resolves a relative path against the folder it was started in.
+ * This also works for clients on another laptop, where a path resolved
+ * on the client's own disk would not exist on the scheduler's machine.
+ * Bare names (e.g. "ls") run from PATH on the worker. */
 static int resolve_submit_path(const char *raw, char *out, size_t out_sz)
 {
-    if (strchr(raw, '/') == NULL) {
-        if (strlen(raw) >= out_sz) {
-            printf("[Client] Path is too long (max %zu characters).\n", out_sz - 1);
-            return -1;
-        }
-        snprintf(out, out_sz, "%s", raw);
-        return 0;
-    }
-
-    char resolved[PATH_MAX];
-    if (realpath(raw, resolved) == NULL) {
-        printf("[Client] Cannot resolve '%s': %s.\n", raw, strerror(errno));
+    if (strlen(raw) >= out_sz) {
+        printf("[Client] Path is too long (max %zu characters).\n", out_sz - 1);
         return -1;
     }
-    if (strlen(resolved) >= out_sz) {
-        printf("[Client] Resolved path is too long (max %zu characters).\n", out_sz - 1);
-        return -1;
-    }
-    snprintf(out, out_sz, "%s", resolved);
+    snprintf(out, out_sz, "%s", raw);
     return 0;
 }
 
