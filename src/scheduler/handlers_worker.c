@@ -121,6 +121,9 @@ static int on_job_done(conn_t *c, const void *buf, uint32_t len)
     }
 
     workers_release(w, j);                       /* cores and RAM go back to the pool */
+    int was_preempted = j->preempting;
+    j->preempting = 0;
+    if (!was_preempted || state != JOB_QUEUED) j->preempt_for = 0;   /* no hold unless requeued */
     j->exit_code    = (int32_t)ntohl((uint32_t)d.exit_code);
     j->peak_ram_mb  = ntohl(d.peak_ram_mb);
     j->cpu_time_ms  = ntohl(d.cpu_time_ms);
@@ -151,8 +154,16 @@ static int on_job_done(conn_t *c, const void *buf, uint32_t len)
     case JOB_QUEUED:                             /* preempted or migrated: not an attempt */
         if (j->attempts > 0) j->attempts--;
         j->worker_id = 0;
-        job_set_state(j, JOB_QUEUED, "(stopped by worker, no attempt used)");
-        events_to_owner(j, "Job %u stopped on Worker %d and moved back to QUEUED.", j->id, w->id);
+        if (was_preempted) {
+            char why[64];
+            snprintf(why, sizeof why, "(preempted for Job %u, no attempt used)", j->preempt_for);
+            job_set_state(j, JOB_QUEUED, why);
+            events_to_owner(j, "Job %u preempted by Job %u on Worker %d, moved back to QUEUED.",
+                            j->id, j->preempt_for, w->id);
+        } else {
+            job_set_state(j, JOB_QUEUED, "(stopped by worker, no attempt used)");
+            events_to_owner(j, "Job %u stopped on Worker %d and moved back to QUEUED.", j->id, w->id);
+        }
         break;
     default:                                     /* JOB_FAILED or anything unexpected */
         job_set_state(j, JOB_FAILED, NULL);
