@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "cron.h"
+#include "deps.h"
 #include "events.h"
 #include "handlers.h"
 #include "jobs.h"
@@ -11,6 +13,7 @@
 #include "net.h"
 #include "protocol.h"
 #include "sched.h"
+#include "transfer.h"
 #include "workers.h"
 
 static void send_reply(const conn_t *c, int ok, const char *fmt, ...)
@@ -63,11 +66,21 @@ static int on_submit(conn_t *c, const void *buf, uint32_t len)
         send_ack(c, -1, SUBMIT_INVALID);
         return 0;
     }
-    if (ndeps > 0 || every > 0) {             /* Sections 8 and 12 */
-        log_line("SCHEDULER", "Rejected submit from %s: dependencies and -every not supported yet", c->user);
-        send_ack(c, -1, SUBMIT_INVALID);
+    if (every > 0) {                                  /* Section 12: a template, not a job */
+        if (ndeps > 0) {
+            log_line("SCHEDULER", "Rejected submit from %s: -every cannot be combined with -depends-on", c->user);
+            send_ack(c, -1, SUBMIT_INVALID);
+            return 0;
+        }
+        uint32_t tid = cron_register(c->user, s.path, cores, ram, gpu, time_s, prio,
+                                     ntohl(s.preemptible) ? 1 : 0, ntohl(s.group_id), every);
+        send_ack(c, tid ? (int32_t)tid : -1, tid ? SUBMIT_OK_CRON : SUBMIT_INTERNAL);
         return 0;
     }
+    uint32_t dep_ids[MAX_DEPS];                       /* Section 8 */
+    int ndep_ids = 0;
+    int derr = deps_resolve(c->user, s.deps, ndeps, dep_ids, &ndep_ids);
+    if (derr) { send_ack(c, -1, derr); return 0; }
     if (jobs_queued_count() >= QUEUE_CAP) {
         log_line("SCHEDULER", "Submit from %s rejected: queue full (%d jobs)", c->user, QUEUE_CAP);
         send_ack(c, -1, SUBMIT_QUEUE_FULL);
@@ -81,6 +94,8 @@ static int on_submit(conn_t *c, const void *buf, uint32_t len)
     }
     j->preemptible = ntohl(s.preemptible) ? 1 : 0;
     j->group_id = ntohl(s.group_id);
+    deps_attach(j, dep_ids, ndep_ids);
+    transfer_prepare_job(j);                          /* hash the binary (Section 13) */
     log_line("SCHEDULER", "Job %u SUBMITTED by %s", j->id, c->user);
     send_ack(c, (int32_t)j->id, SUBMIT_OK);
     sched_kick();
@@ -250,6 +265,17 @@ static int on_logs_stop(conn_t *c, const void *buf, uint32_t len)
     return 0;
 }
 
+static int on_cancel_cron(conn_t *c, const void *buf, uint32_t len)
+{
+    if (len != sizeof(msg_cron_ref_t) || c->kind != CONN_CLIENT) return -1;
+    msg_cron_ref_t r;
+    memcpy(&r, buf, sizeof r);
+    char text[MAX_EVENT_LEN];
+    int ok = cron_cancel(ntohl(r.template_id), c->user, text, sizeof text);
+    send_reply(c, ok, "%s", text);
+    return 0;
+}
+
 int handlers_client_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
 {
     switch (type) {
@@ -260,11 +286,9 @@ int handlers_client_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
     case MSG_C_CANCEL:    return on_cancel(c, buf, len);
     case MSG_C_LOGS:      return on_logs(c, buf, len);
     case MSG_C_LOGS_STOP: return on_logs_stop(c, buf, len);
-    case MSG_C_MIGRATE:   return on_migrate(c, buf, len);
-    case MSG_C_CRONS:
-    case MSG_C_CANCEL_CRON:
-        send_reply(c, 0, "Not supported yet.");     /* Sections 12 and 14 */
-        return 0;
+    case MSG_C_CRONS:       return cron_send_list(c->fd) < 0 ? -1 : 0;
+    case MSG_C_CANCEL_CRON: return on_cancel_cron(c, buf, len);
+    case MSG_C_MIGRATE:     return on_migrate(c, buf, len);
     default:
         log_line("SCHEDULER", "Client message type %u not handled yet", type);
         return 0;

@@ -12,6 +12,7 @@
 #include "net.h"
 #include "protocol.h"
 #include "sched.h"
+#include "transfer.h"
 #include "workers.h"
 
 static worker_t *worker_of(const conn_t *c)
@@ -33,6 +34,7 @@ static int on_register(conn_t *c, const void *buf, uint32_t len)
     }
     c->kind = CONN_WORKER;
     c->worker_id = w->id;
+    transfer_worker_reset(w);                    /* a reused slot must not inherit old cache hashes */
 
     msg_register_ack_t ack = { htonl((uint32_t)w->id) };
     if (send_msg(c->fd, MSG_S_REGISTER_ACK, &ack, sizeof ack) < 0) return -1;
@@ -208,6 +210,8 @@ int handlers_worker_msg(conn_t *c, uint32_t type, const void *buf, uint32_t len)
     case MSG_W_JOB_DONE:  return on_job_done(c, buf, len);
     case MSG_W_DRAINING:  return on_draining(c);
     case MSG_W_CHECKPOINT: return on_checkpoint(c, buf, len);
+    case MSG_W_CACHE_REPORT: return w ? transfer_on_cache_report(w, buf, len) : -1;   /* Section 13 */
+    case MSG_W_CACHE_MISS:   return w ? transfer_on_cache_miss(w, buf, len) : -1;
     default:
         log_line("SCHEDULER", "Worker message type %u not handled yet", type);
         return 0;

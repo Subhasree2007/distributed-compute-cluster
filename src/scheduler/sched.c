@@ -8,6 +8,9 @@
 #include <time.h>
 #include "checkpoint.h"
 #include "conn.h"
+#include "cron.h"
+#include "deps.h"
+#include "transfer.h"
 #include "events.h"
 #include "jobs.h"
 #include "log.h"
@@ -56,10 +59,12 @@ static int qualifies(const worker_t *w, const job_t *j)
            w->free_ram >= j->ram_mb && w->free_gpu >= j->gpu;
 }
 
-/* Step 3 tiebreak (4D): lower CPU load, then fewer running jobs.
- * Section 13 will put "idle" and "binary cached" in front of these. */
-static int prefer(const worker_t *a, const worker_t *b)
+static int prefer(const worker_t *a, const worker_t *b, const job_t *j)
 {
+    int a_idle = a->running_jobs == 0, b_idle = b->running_jobs == 0;
+    if (a_idle != b_idle) return a_idle;
+    int a_has = worker_has_hash(a, j->hash), b_has = worker_has_hash(b, j->hash);
+    if (a_has != b_has) return a_has;
     if (a->cpu_load != b->cpu_load) return a->cpu_load < b->cpu_load;
     if (a->running_jobs != b->running_jobs) return a->running_jobs < b->running_jobs;
     return a->id < b->id;
@@ -73,8 +78,8 @@ static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
         for (int i = 0; i < MAX_WORKERS; i++) {
             worker_t *w = workers_slot(i);
             if (!w || !qualifies(w, j) || w->id == skip) continue;
-            if (!best || prefer(w, best))            { second = best; best = w; }
-            else if (!second || prefer(w, second))   { second = w; }
+            if (!best || prefer(w, best, j))            { second = best; best = w; }
+            else if (!second || prefer(w, second, j))   { second = w; }
         }
         if (best || !skip) break;
     }
@@ -82,9 +87,15 @@ static worker_t *choose_worker(const job_t *j, worker_t **runner_up)
     return best;
 }
 
-static void why_chosen(const worker_t *win, const worker_t *lose, char *buf, size_t n)
+static void why_chosen(const worker_t *win, const worker_t *lose, const job_t *j, char *buf, size_t n)
 {
-    if (win->cpu_load != lose->cpu_load)
+    int w_idle = win->running_jobs == 0, l_idle = lose->running_jobs == 0;
+    int w_has = worker_has_hash(win, j->hash), l_has = worker_has_hash(lose, j->hash);
+    if (w_idle != l_idle)
+        snprintf(buf, n, "idle vs busy");
+    else if (w_has != l_has)
+        snprintf(buf, n, "binary cached vs not cached, both %s", w_idle ? "idle" : "busy");
+    else if (win->cpu_load != lose->cpu_load)
         snprintf(buf, n, "CPU %u%% vs %u%%", win->cpu_load, lose->cpu_load);
     else if (win->running_jobs != lose->running_jobs)
         snprintf(buf, n, "CPU tied at %u%%, %d running jobs vs %d",
@@ -93,24 +104,6 @@ static void why_chosen(const worker_t *win, const worker_t *lose, char *buf, siz
         snprintf(buf, n, "all tied, lowest worker id");
 }
 
-/* transfer_mode 0 = the worker runs `path` by name. Binary transfer and caching
- * (modes 1 and 2) come with Section 13. */
-static int send_assign(const worker_t *w, const job_t *j)
-{
-    msg_assign_job_t m;
-    memset(&m, 0, sizeof m);
-    m.job_id = htonl(j->id);
-    m.cores  = htonl(j->cores);
-    m.ram_mb = htonl(j->ram_mb);
-    m.time_s = htonl(j->time_s);
-    m.gpu    = htonl(j->gpu);
-    m.transfer_mode  = htonl(0);
-    m.file_size      = htonl(0);
-    m.has_checkpoint = htonl(j->ckpt ? 1 : 0);
-    snprintf(m.path, sizeof m.path, "%s", j->path);
-    if (send_msg(w->fd, MSG_S_ASSIGN_JOB, &m, sizeof m) < 0) return -1;
-    return ckpt_send(w->fd, w->id, j);           /* the checkpoint follows the ASSIGN (14) */
-}
 
 static void run_pass(void)
 {
@@ -130,7 +123,7 @@ static void run_pass(void)
         worker_t *second;
         worker_t *w = choose_worker(j, &second);                  /* steps 2 and 3 */
 
-        if (w && send_assign(w, j) < 0) {
+        if (w && transfer_send_job(w, j) < 0) {
             log_line("SCHEDULER", "Could not send Job %u to Worker %d", j->id, w->id);
             w = NULL;
         }
@@ -141,7 +134,7 @@ static void run_pass(void)
 
         if (second) {
             char why[96];
-            why_chosen(w, second, why, sizeof why);
+            why_chosen(w, second, j, why, sizeof why);
             log_line("SCHEDULER", "Job %u -> Worker %d (chosen over %d: %s)",
                      j->id, w->id, second->id, why);
         } else {
@@ -253,6 +246,8 @@ static void check_heartbeats(void)
 void sched_tick(void)
 {
     long now = mono_ms();
+    cron_tick();      /* Section 12: inject due copies */
+    deps_update();    /* Section 8: WAITING -> QUEUED / CANCELLED */
     if (now - last_check_ms >= 100) {              /* cheap, but not on every message */
         last_check_ms = now;
         check_heartbeats();
